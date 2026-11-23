@@ -22,7 +22,6 @@ IMPORTANT DEPLOYMENT NOTE (v0.2.6):
 from __future__ import annotations
 
 import argparse
-import collections
 import contextlib
 import json
 import math
@@ -97,11 +96,6 @@ def _default_bundled_onnx() -> Path | None:
     names = (
         "jepad_encoder_v2_6.onnx",
         "phoebe_3d_jepa_v2_6_playground.onnx",
-        "jepad_encoder_v2_5.onnx",
-        "phoebe_3d_jepa_v2_5_playground.onnx",
-        "jepad_encoder_v2_4.onnx",
-        "phoebe_3d_jepa_v2_4_playground.onnx",
-        "phoebe_3d_jepa_v2_3_playground.onnx",
     )
     for root in roots:
         for name in names:
@@ -165,7 +159,7 @@ class JepaTick:
 
 
 class OnnxJepaEngine:
-    """Single-thread ONNX Runtime engine wrapping ContactPhaseJEPA3D (v2.6 / v2.5 / v2.4 / encoder-only)."""
+    """Single-thread ONNX Runtime engine wrapping stateful JEPA v2.6 (`jepad_encoder_v2_6.onnx`)."""
 
     def __init__(
         self,
@@ -183,6 +177,11 @@ class OnnxJepaEngine:
         self.session = ort.InferenceSession(str(onnx_path), opts, providers=["CPUExecutionProvider"])
         self.in_names = [i.name for i in self.session.get_inputs()]
         self.out_names = [o.name for o in self.session.get_outputs()]
+        if "state_in" not in self.in_names or "state_out" not in self.out_names:
+            raise ValueError(
+                f"{onnx_path.name} is missing stateful v2.6 `state_in`/`state_out` tensors "
+                f"(inputs={self.in_names}, outputs={self.out_names})."
+            )
         meta = self.session.get_modelmeta().custom_metadata_map or {}
 
         self.hist_len = int(meta.get("hist_len", HIST_LEN))
@@ -200,48 +199,37 @@ class OnnxJepaEngine:
         self.tau_99 = float(tau_99 if tau_99 is not None else default_tau)
         self.auto_calibrate_walk = auto_calibrate_walk and (tau_99 is None)
         self.cal_walk_ticks = max(50, int(cal_walk_ticks))
-        self.has_direct_surprise = "surprise" in self.out_names
         zpf_raw = meta.get("z_pers_flat")
         self.z_pers_flat: np.ndarray | None = (
             np.asarray([float(x) for x in zpf_raw.split(",") if x.strip()], dtype=np.float32)
             if zpf_raw else None
         )
 
-        self.ring: collections.deque[np.ndarray] = collections.deque(maxlen=self.hist_len)
-        self.pred_hist: collections.deque[np.ndarray] = collections.deque(maxlen=25)
-        self.z_flat_ref: np.ndarray | None = self.z_pers_flat.copy() if (self.z_pers_flat is not None and len(self.z_pers_flat) == self.z_slow_dim) else None
+        self.z_flat_ref: np.ndarray | None = (
+            self.z_pers_flat.copy()
+            if (self.z_pers_flat is not None and len(self.z_pers_flat) == self.z_slow_dim)
+            else None
+        )
         self.walk_cal_surps: list[float] = []
         self.walk_cal_zs: list[np.ndarray] = []
         self.walk_calibrated = self.tau_99_manual
         self.surp_ema = 0.0
         self.warmup_frames = 0
         self._frz0 = np.array([0.0], dtype=np.float32)
-        self.is_stateful_v26 = "state_in" in self.in_names
-        self.zc_dim = int(meta.get("zc_dim", 34 if self.is_stateful_v26 else 24))
-        if self.is_stateful_v26:
-            st_meta = next((i for i in self.session.get_inputs() if i.name == "state_in"), None)
-            st_dim = (
-                int(st_meta.shape[-1])
-                if (st_meta is not None and isinstance(st_meta.shape[-1], int) and st_meta.shape[-1] > 0)
-                else int(meta.get("state_dim", 4484))
-            )
-            self.v26_state = np.zeros((1, 1, st_dim), dtype=np.float32)
-        else:
-            self.v26_state = None
-        z_in_meta = next((i for i in self.session.get_inputs() if i.name == "z_pers_prev"), None)
-        z_in_dim = int(z_in_meta.shape[-1]) if (z_in_meta is not None and isinstance(z_in_meta.shape[-1], int) and z_in_meta.shape[-1] > 0) else self.z_slow_dim
-        self.z_pers_lp = np.zeros((1, z_in_dim), dtype=np.float32)
-        self.z_pers_primed_stage = 0  # 0=unprimed, 1=t0 primed (single clean prime, zero mid-walk overwrite!)
+        self.is_stateful_v26 = True
+        self.zc_dim = int(meta.get("zc_dim", 34))
+        st_meta = next(i for i in self.session.get_inputs() if i.name == "state_in")
+        st_dim = (
+            int(st_meta.shape[-1])
+            if (isinstance(st_meta.shape[-1], int) and st_meta.shape[-1] > 0)
+            else int(meta.get("state_dim", 4484))
+        )
+        self.v26_state = np.zeros((1, 1, st_dim), dtype=np.float32)
 
     def reset(self) -> None:
-        self.ring.clear()
-        self.pred_hist.clear()
         self.surp_ema = 0.0
         self.warmup_frames = 0
-        self.z_pers_lp.fill(0.0)
-        self.z_pers_primed_stage = 0
-        if self.v26_state is not None:
-            self.v26_state.fill(0.0)
+        self.v26_state.fill(0.0)
 
     def idle_tick(self) -> JepaTick:
         """Zero-surprise nominal tick emitted while held in mid-air (`picked_up=True`) without polluting `v26_state`."""
@@ -258,25 +246,6 @@ class OnnxJepaEngine:
             z_c=np.zeros(self.zc_dim, dtype=np.float32),
         )
 
-    def _prime_z_pers_lp(self, feeds: dict[str, np.ndarray]) -> None:
-        """Prime z_pers_lp cleanly ONCE at t=0 (exact z_pers_flat from ONNX metadata when available)."""
-        z_in_dim = self.z_pers_lp.shape[1]
-        if self.z_pers_flat is not None and len(self.z_pers_flat) == self.z_slow_dim:
-            if z_in_dim == 2 * self.z_slow_dim:
-                self.z_pers_lp[0] = np.concatenate([self.z_pers_flat, self.z_pers_flat])
-            else:
-                self.z_pers_lp[0] = self.z_pers_flat[:z_in_dim]
-            return
-        self.z_pers_lp.fill(0.0)
-        feeds["z_pers_prev"] = self.z_pers_lp
-        out0 = dict(zip(self.out_names, self.session.run(self.out_names, feeds), strict=True))
-        zc0 = np.asarray(out0["z_c"], dtype=np.float32).reshape(-1)
-        zp0 = zc0[: self.z_slow_dim] / max(1e-4, self.alpha_lp)
-        if z_in_dim == 2 * self.z_slow_dim:
-            self.z_pers_lp[0] = np.concatenate([zp0, zp0])
-        else:
-            self.z_pers_lp[0] = zp0[:z_in_dim]
-
     def step(
         self,
         obs_61: np.ndarray,
@@ -287,29 +256,9 @@ class OnnxJepaEngine:
         obs = np.asarray(obs_61, dtype=np.float32).reshape(OBS_DIM)
         self.warmup_frames += 1
 
-        obs_arr = obs[None, :]                              # (1, 61)
-        if self.is_stateful_v26 and self.v26_state is not None:
-            feeds: dict[str, np.ndarray] = {"obs": obs_arr, "state_in": self.v26_state}
-            if "freeze_z_slow" in self.in_names:
-                feeds["freeze_z_slow"] = self._frz0
-        else:
-            if not self.ring:
-                for _ in range(self.hist_len):
-                    self.ring.append(obs.copy())
-            else:
-                self.ring.append(obs.copy())
-            hist_arr = np.stack(self.ring, axis=0)[None, :, :]  # (1, 40, 61)
-            feeds = {"hist": hist_arr}
-            if "obs" in self.in_names:
-                feeds["obs"] = obs_arr
-            if "freeze_z_slow" in self.in_names:
-                feeds["freeze_z_slow"] = self._frz0
-            if "z_pers_prev" in self.in_names:
-                # Single clean t=0 prime (matches DeployRobotdV25, PhoebeSim, eval_policy_v25 — ZERO mid-walk overwrite!)
-                if self.z_pers_primed_stage == 0:
-                    self._prime_z_pers_lp(feeds)
-                    self.z_pers_primed_stage = 1
-                feeds["z_pers_prev"] = self.z_pers_lp
+        feeds: dict[str, np.ndarray] = {"obs": obs[None, :], "state_in": self.v26_state}
+        if "freeze_z_slow" in self.in_names:
+            feeds["freeze_z_slow"] = self._frz0
 
         t0 = time.perf_counter()
         outs = self.session.run(self.out_names, feeds)
@@ -317,22 +266,8 @@ class OnnxJepaEngine:
         out_map = dict(zip(self.out_names, outs, strict=True))
 
         zc = np.asarray(out_map["z_c"], dtype=np.float32).reshape(-1)
-        if self.is_stateful_v26 and "state_out" in out_map:
-            self.v26_state = np.asarray(out_map["state_out"], dtype=np.float32)
-        if "z_pers_prev" in self.in_names:
-            if "z_pers_next" in out_map:
-                self.z_pers_lp[0] = np.asarray(out_map["z_pers_next"], dtype=np.float32).reshape(-1)
-            else:
-                self.z_pers_lp[0] = zc[: self.z_pers_lp.shape[1]]
-        if self.has_direct_surprise:
-            surp_raw = float(np.asarray(out_map["surprise"]).reshape(-1)[0])
-        elif "pred_tubelet" in out_map and "obs_tubelet" in out_map:
-            pred_t = np.asarray(out_map["pred_tubelet"], dtype=np.float32).reshape(-1)
-            obs_t = np.asarray(out_map["obs_tubelet"], dtype=np.float32).reshape(-1)
-            self.pred_hist.append(pred_t)
-            surp_raw = float(np.mean((self.pred_hist[-21] - obs_t) ** 2)) if len(self.pred_hist) >= 21 else 0.0
-        else:
-            surp_raw = 0.0
+        self.v26_state = np.asarray(out_map["state_out"], dtype=np.float32)
+        surp_raw = float(np.asarray(out_map["surprise"]).reshape(-1)[0]) if "surprise" in out_map else 0.0
 
         z_pers = zc[: min(self.z_slow_dim, len(zc))]
         walking = (cmd_mag > 0.04) if is_walking is None else bool(is_walking)
