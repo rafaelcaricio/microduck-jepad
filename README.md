@@ -89,6 +89,15 @@ jepad-calibrate --flat /tmp/phoebe_flat_tile.jsonl
 
 See [docs/HARDWARE_BRINGUP.md](docs/HARDWARE_BRINGUP.md) for the complete 10-minute Raspberry Pi / Microduck bring-up checklist and systemd unit (`jepad.service`).
 
+## Scientific References
+
+`jepad` builds on the following peer-reviewed and preprint works (see [docs/REFERENCES.md](docs/REFERENCES.md) for full component-to-paper mappings and BibTeX):
+
+- **World Models & Collapse-Free JEPA:** LeCun (2022) (*JEPA*); Assran et al., CVPR 2023 ([I-JEPA, arXiv:2301.08243](https://arxiv.org/abs/2301.08243)); Balestriero & LeCun (2025) ([LeJEPA / SIGReg, arXiv:2511.08544](https://arxiv.org/abs/2511.08544)); Maes et al. (2026) ([LeWorldModel, arXiv:2603.19312](https://arxiv.org/abs/2603.19312)); Sun et al. (2026) ([SADL, arXiv:2611.21596](https://arxiv.org/abs/2611.21596)); Grill et al., NeurIPS 2020 ([BYOL EMA target, arXiv:2006.07733](https://arxiv.org/abs/2006.07733)); Zhang et al. (2026) ([JEPA-TTT, arXiv:2610.00722](https://arxiv.org/abs/2610.00722), `v3` online-adaptation roadmap).
+- **Conditioning, Architecture & OOD Transfer:** Perez et al., AAAI 2018 ([FiLM, arXiv:1709.07871](https://arxiv.org/abs/1709.07871)); Kumar et al., ICLR 2022 ([LP-FT, arXiv:2202.10054](https://arxiv.org/abs/2202.10054)); Bai, Kolter & Koltun (2018) ([Causal TCN, arXiv:1803.01271](https://arxiv.org/abs/1803.01271)); Zhang & Sennrich, NeurIPS 2019 ([RMSNorm, arXiv:1910.07467](https://arxiv.org/abs/1910.07467)).
+- **Legged Adaptation & RL Foundations:** Kumar et al., RSS 2021 ([RMA, arXiv:2107.04034](https://arxiv.org/abs/2107.04034)); Johannink et al., ICRA 2019 ([Residual RL, arXiv:1812.03201](https://arxiv.org/abs/1812.03201)); Mittal et al., ICRA 2024 ([Task Symmetry in RL, arXiv:2403.04359](https://arxiv.org/abs/2403.04359)); Pinto et al., RSS 2018 ([Asymmetric Actor-Critic, arXiv:1710.06542](https://arxiv.org/abs/1710.06542)); Schulman et al. (2017) ([PPO, arXiv:1707.06347](https://arxiv.org/abs/1707.06347)); Schulman et al., ICLR 2016 ([GAE, arXiv:1506.02438](https://arxiv.org/abs/1506.02438)).
+- **Kinematics & Physics:** Lynch & Park (2017), *Modern Robotics: Mechanics, Planning, and Control* (Cambridge Univ. Press, Screw-Jacobian kinematics); Todorov, Erez & Tassa, IROS 2012 (*MuJoCo*).
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
