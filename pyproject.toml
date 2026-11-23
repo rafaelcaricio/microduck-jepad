@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "jepad"
 version = "0.2.6"
-description = "Zero-PyTorch 50 Hz Proprioceptive JEPA v2.6 World-Model Sidecar & Stock-robotd Drop-In Tools for Microduck / Phoebe (robotd API v68)"
+description = "Lightweight proprioceptive JEPA world-model sidecar and adaptive policy tools for Microduck-class bipedal robots (robotd API v68)"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

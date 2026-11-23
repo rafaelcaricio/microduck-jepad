@@ -1,6 +1,8 @@
-# Real-Hardware Bring-Up Guide (Microduck / Phoebe — JEPA v2.6)
+# Hardware Bring-Up Guide (Microduck & Custom Bipeds)
 
-This guide takes you from zero to **full closed-loop JEPA v2.6 Dual-Rate Proprioceptive World-Model locomotion** (via stock `robotd`'s native stateful ONNX loader — **zero Rust/firmware edits!**) plus live 50 Hz `jepad` observability on a real Microduck / Phoebe (`robotd` API v68) in **~10 minutes**.
+This guide takes you from zero to running `jepad` on a real Microduck-class robot (stock Open Duck Mini / Microduck or custom servo builds) running upstream `robotd` (API v68) in **~10 minutes** — **with zero Rust or firmware edits**.
+
+> **Example build note:** The commands below reference the bundled **Phoebe** example models (`models/jepad_encoder_v2_6.onnx` and `models/phoebe_3d_jepa_v2_6_robotd_walk.onnx`, trained for a custom 3S HL-2915 Microduck). If you are deploying on a stock Dynamixel XL330 Microduck or an STS3215 build, swap in the ONNX files trained for your own robot's MuJoCo model and base walk policy.
 
 ---
 
@@ -14,116 +16,111 @@ source .venv/bin/activate
 pip install -e .
 ```
 
-The `models/` folder bundles both verified `v2.6` incremental-ring CPU ONNX graphs (`3.61 MB` total):
-- `models/phoebe_3d_jepa_v2_6_robotd_walk.onnx` (`2.63 MB`, **`0.622 ms/tick`** on 1 CPU thread — **drop-in stock-`robotd` walk policy!**)
-- `models/jepad_encoder_v2_6.onnx` (`0.98 MB`, **`0.428 ms/tick`** on 1 CPU thread — **slim encoder for `jepad` shadow/reflex**)
+`jepad` has only two runtime dependencies (`numpy` and `onnxruntime` — no PyTorch required on the robot).
 
 ---
 
-## Step 2: Offline Verification (Before Touching the Robot)
+## Step 2: Offline Self-Test (Before Turning Motors On)
 
 ```bash
-# 1. Verify robotd API v68 61-D obs reconstruction, PRE_FALL latch, calibrator & v2.6 reset idempotence
+# 1. Verify telemetry parsing, safety latches, calibrator, and state reset
 python3 -m unittest discover -s tests -v
 
-# 2. Verify 1-thread CPU latency & anomaly spike detection on your robot's ARM CPU
+# 2. Check single-thread CPU latency & anomaly detection on your robot's ARM CPU
 jepad --onnx models/jepad_encoder_v2_6.onnx --self-test
 ```
 
-Expect `< 1.2 ms` p50 on Raspberry Pi 5 / Cortex-A76 (`< 6%` of the 20 ms 50 Hz budget).
+Expect **< 1.2 ms** per tick on a Raspberry Pi 5 / Cortex-A76 (< 6% of the 20 ms 50 Hz control loop budget).
 
 ---
 
-## Step 3: Safe Read-Only Shadow Mode (Zero Actuator Commands!)
+## Step 3: Safe Read-Only Shadow Mode & Floor Calibration
 
-Start Phoebe normally via `robotd` with your stock walking policy, place her on a normal flat floor (tile or hardwood), and launch `jepad` in `--mode shadow`:
+Start your robot normally with `robotd` and your existing walking policy, place it on a normal flat floor (tile or hardwood), and launch `jepad` in read-only `--mode shadow`:
 
 ```bash
 jepad \
   --onnx models/jepad_encoder_v2_6.onnx \
   --sock /run/robotd.sock \
   --mode shadow \
-  --log-out /tmp/phoebe_flat_tile.jsonl
+  --log-out /tmp/flat_floor.jsonl
 ```
 
-1. Walk Phoebe around normally for ~60 seconds on flat ground (`jepad` auto-calibrates `z_flat_ref` and `tau_99` after `150` active walking ticks).
-2. Stop (`Ctrl-C`) and run the channel audit + exact calibration check:
+1. Walk the robot around normally for ~60 seconds on flat ground (`jepad` automatically computes a calm flat-floor baseline after `150` active walking ticks).
+2. Stop (`Ctrl-C`) and audit the recording:
 
 ```bash
-jepad-calibrate --flat /tmp/phoebe_flat_tile.jsonl
+jepad-calibrate --flat /tmp/flat_floor.jsonl
 ```
 
-Confirm `[OK] All 61 observation channels look physically healthy!` and note the recommended `--tau99`.
+Confirm `[OK] All 61 observation channels look physically healthy!` and note the recommended `--tau99` threshold for your floor.
 
-3. Optional: record 30–60s walks on other home surfaces (`rug.jsonl`, `slippery_tile.jsonl`, `ramp.jsonl`) and verify unsupervised latent separation:
+3. *(Optional)* Record 30–60 s walks on other surfaces (`rug.jsonl`, `slippery_tile.jsonl`, `ramp.jsonl`) to verify how clearly the world model separates them:
 
 ```bash
-jepad-calibrate --flat /tmp/phoebe_flat_tile.jsonl --compare /tmp/rug.jsonl /tmp/ramp.jsonl
+jepad-calibrate --flat /tmp/flat_floor.jsonl --compare /tmp/rug.jsonl /tmp/ramp.jsonl
 ```
 
 ---
 
-## Step 4 (Recommended): Load Full Closed-Loop JEPA v2.6 Directly Into Stock `robotd`!
+## Step 4 (Recommended): Load a Drop-In Adaptive Policy Into Stock `robotd`
 
-Because upstream `robotd` (`duck-control/src/policy.rs:606-685`) natively executes stateful `(obs, h_in, c_in) -> (actions, h_out, c_out)` ONNX policies at 50 Hz, you get **full closed-loop Dual-Rate World-Model joint-space adaptation (zero Rust edits, zero IPC contention with `padd`/`autod`)**.
+Upstream `robotd` natively executes stateful `(obs, h_in, c_in) -> (actions, h_out, c_out)` ONNX policies at 50 Hz (`duck-control/src/policy.rs`), giving you full closed-loop leg adaptation with zero firmware edits and zero joystick contention.
 
-### Critical 3S Phoebe `robotd` Settings (Read Before Loading!)
+### Check `[policy]` in `robotd.toml` First
 
-Upstream `robotd` **does not read ONNX `action_scale` metadata** (`duck-control/src/policy.rs:588-692`) and ships with 2S Microduck defaults (`action_scale = 0.9`, `voltage_adapt = true` with `nominal_voltage = 7.4` clamped to `9.5 V` -> `0.9 * 7.4 / 9.5 = 0.701`, a silent **`-30%` action crush** on Phoebe's 3S 11.1–12.6 V HL-2915 bus!). In addition, if a separate standing policy is loaded in `[policy] stand`, `robotd` zeroes `h_in` whenever `||cmd|| <= 0.05 m/s`.
-
-1. Verify your Phoebe `robotd.toml` sets:
-```toml
-[policy]
-action_scale = 1.0
-voltage_adapt = false
-```
-*(Note: `jepa_v2_6` was trained with 50% `robotd` action IIR randomization `legs=0.7, head=0.5` and verified across `N=128` GPU IIR parity + `K=10` live CPU `PhoebeSim` seeds — no IIR changes required!)*
-
-2. Disable separate `stand` switching (JEPA v2.6 is mathematically bit-identical to `JEPA OFF` at calm stand: `stand_diff = 0.00e+00`!) and load the stateful walk ONNX:
+Upstream `robotd` defaults to stock 2S Microduck settings (`action_scale = 0.9`, `voltage_adapt = true` around `7.4 V`).
+- **On a 3S custom build (like the Phoebe HL-2915 example):** Leaving 2S `voltage_adapt = true` silently shrinks actions by ~30%! Make sure `robotd.toml` sets:
+  ```toml
+  [policy]
+  action_scale = 1.0
+  voltage_adapt = false
+  ```
+- **Keep `stand` slot unloaded (`none`):** If a separate standing policy is loaded, `robotd` resets the recurrent state `h_in` every time speed drops below `0.05 m/s`. Because the adaptive policy is mathematically identical to the base policy at calm stand (`0.0` difference), you can safely unload the separate `stand` slot:
 
 ```bash
 robotctl policy load stand none
-robotctl policy load walk ~/jepad/models/phoebe_3d_jepa_v2_6_robotd_walk.onnx
+robotctl policy load walk ~/jepad/models/<your_robot_adaptive_walk.onnx>
 ```
 
-3. Run `jepad --mode shadow` alongside it for live 34-D latent terrain/dynamics telemetry and JSONL recording:
+You can still run `jepad --mode shadow` alongside it for live telemetry and JSONL logging:
 
 ```bash
-jepad --onnx ~/jepad/models/jepad_encoder_v2_6.onnx --sock /run/robotd.sock --mode shadow
+jepad --onnx ~/jepad/models/<your_robot_encoder.onnx> --sock /run/robotd.sock --mode shadow
 ```
 
-To switch back to your original walk policy at any time:
+To revert to your original walking policy at any time:
 ```bash
-robotctl policy load walk <path-to-your-stock-walk.onnx>
+robotctl policy load walk <path-to-your-original-walk.onnx>
 ```
 
 ---
 
-## Step 5 (Alternative): Active Sidecar `K=4` Reflex Velocity Governor
+## Step 5 (Alternative): Active Sidecar Reflex Brake
 
-If you prefer keeping the stock walk policy untouched and adding speed-aware `K = 4` causal innovation braking over `/run/robotd.sock`:
+If you prefer keeping your existing walking policy untouched and adding a slip/fall speed governor over `/run/robotd.sock`:
 
 ```bash
 jepad \
-  --onnx models/jepad_encoder_v2_6.onnx \
+  --onnx models/<your_robot_encoder.onnx> \
   --sock /run/robotd.sock \
   --mode reflex \
   --govern-move \
   --tau99 <your_calibrated_tau99>
 ```
 
-> **Note:** If a 50 Hz joystick writer (`padd` or `autod`) is simultaneously active during `--govern-move`, `jepad` emits a one-time contention warning; for smooth gamepad driving on slippery or uneven terrain, prefer **Step 4** (`phoebe_3d_jepa_v2_6_robotd_walk.onnx` + `jepad --mode shadow`).
+> **Gamepad note:** If a 50 Hz joystick daemon (`padd` or `autod`) is simultaneously sending commands while `--govern-move` is active, `jepad` logs a one-time contention warning. For smooth manual driving on rough or slippery terrain, prefer **Step 4** (drop-in adaptive policy + `--mode shadow`).
 
-**Built-in Hardware Safety Interlocks (`v0.2.6`):**
-- Never calls `robot.pose {active: true}` while walking and never sends broken id-less `robot.stop` — sends clean zero-velocity `robot.move {vx:0, vy:0, vyaw:0}` on `PRE_FALL` (`S > 2.5x eff_tau_99` for 3 ticks) and stays latched until operator stick release (`||ext_req|| <= 0.02`) OR `10` consecutive genuinely calm ticks (`ratio < 0.85`, `0.20 s`), with 10 Hz keepalive across `[0.85, 1.0]` (zero 500 ms deadman hole).
-- Speed-aware surprise margin (`eff_tau = tau_99 * (1 + 0.65 * max(0, |vx| - 0.22))`) prevents false braking during fast flat walks (`0.35–0.40 m/s`).
-- Respects `safety.picked_up == true` (instantly suspends reflexes and zeroes surprise while held).
-- Latches external `move.requested` ONLY when `move.source != "jepad"` with `0.50 s` TTL and immediate stick-release clear (`||ext_req|| <= 0.02`).
-- Resets target IIR state on `policy != "walk"` without zeroing `prev_q_rel` on 1-tick `"held"` bus-coast glitches, tolerates malformed NDJSON lines, and uses `dt`-aware finite-difference velocities when `velocities: []`.
+### Built-In Safety Interlocks
+
+- **Clean pre-fall brake:** If unexpected motion spikes above `2.5x` the speed-adjusted threshold for 3 consecutive ticks, `jepad` sends a clean zero-velocity command (`robot.move {vx: 0, vy: 0, vyaw: 0}`) and stays latched until either the operator releases the stick or the robot is calm for 10 consecutive ticks (`0.20 s`).
+- **Speed-aware threshold:** Automatically gives extra headroom during fast flat walking (`0.35–0.40 m/s`) so normal brisk walking does not false-trigger braking.
+- **Picked-up awareness:** Respects `safety.picked_up == true`, immediately suspending reflexes while the robot is held in the air.
+- **Bus resilience:** Ignores single-tick bus hiccups, tolerates malformed NDJSON lines, and falls back to `dt`-aware joint velocity estimates if the bus omits raw velocities.
 
 ---
 
-## Step 6: Optional Systemd Service (`jepad.service`)
+## Step 6: Optional `systemd` Service (`jepad.service`)
 
 ```bash
 sudo mkdir -p /opt/jepad
