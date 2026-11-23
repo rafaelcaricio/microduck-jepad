@@ -51,7 +51,8 @@ def test_v68_robot_state_reconstruction_and_dt_fallback() -> None:
     assert np.allclose(obs0[3:6], [0.02, -0.04, -0.999], atol=1e-5)
     assert np.allclose(obs0[6:20], q0_14 - jepad.HOME_POS, atol=1e-5)
     assert np.allclose(obs0[20:34], dq0_14, atol=1e-5)
-    assert np.allclose(obs0[34:48], a0_raw, atol=1e-5)
+    # Upstream robotd pairs q_t with targets_t (from a_t), so tick 0 obs[34:48] is zeros (a_{-1}) and a0_raw latches for tick 1!
+    assert np.allclose(obs0[34:48], 0.0, atol=1e-6)
     assert np.allclose(obs0[48:51], [0.20, 0.00, -0.12], atol=1e-5)
     assert np.allclose(obs0[51:55], [0.10, -0.08, 0.25, 0.03], atol=1e-5)
     assert np.allclose(obs0[55:61], [0.0, 0.0, -0.015, 0.04, -0.06, 0.0], atol=1e-5)
@@ -76,14 +77,22 @@ def test_v68_robot_state_reconstruction_and_dt_fallback() -> None:
     }
     res1 = jepad.build_obs_61_from_robot_state(pkt1, pstate, now_mono=10.04)
     assert np.allclose(res1.obs_61[20:34], dq0_14, atol=1e-4)
-    assert np.allclose(res1.obs_61[34:48], a1_raw, atol=1e-5)
+    assert np.allclose(res1.obs_61[34:48], a0_raw, atol=1e-5)
     assert np.allclose(res1.external_req, [0.22, 0.01, -0.15], atol=1e-5)
 
-    # 1-tick `"held"` bus-coast glitch must reset prev_targets_14 WITHOUT zeroing prev_q_rel (no dq=0 spike)!
-    q2_14 = q1_14 + dq0_14 * 0.02
-    pkt_held = dict(pkt1, t=1.06, policy="held", joints=_ins_mouth(q2_14, 0.0), velocities=[], targets=_ins_mouth(jepad.HOME_POS, 0.0))
-    res_held = jepad.build_obs_61_from_robot_state(pkt_held, pstate, now_mono=10.06)
-    assert pstate.prev_targets_14 is None
+    # Tick 2 must emit IIR-inverted a1_raw into obs_2[34:48]!
+    q2_walk = q1_14 + dq0_14 * 0.02
+    a2_raw = rng.uniform(-0.2, 0.2, size=14).astype(np.float32)
+    y2_filt = jepad.IIR_ALPHA * (jepad.HOME_POS + a2_raw * action_scale) + (1.0 - jepad.IIR_ALPHA) * y1_filt
+    pkt2 = dict(pkt1, t=1.06, joints=_ins_mouth(q2_walk, 0.0), targets=_ins_mouth(y2_filt, 0.0))
+    res2 = jepad.build_obs_61_from_robot_state(pkt2, pstate, now_mono=10.06)
+    assert np.allclose(res2.obs_61[34:48], a1_raw, atol=1e-5)
+
+    # 1-tick `"held"` bus-coast glitch must reset prev_targets_14 & prev_act_14 WITHOUT zeroing prev_q_rel (no dq=0 spike)!
+    q3_14 = q2_walk + dq0_14 * 0.02
+    pkt_held = dict(pkt1, t=1.08, policy="held", joints=_ins_mouth(q3_14, 0.0), velocities=[], targets=_ins_mouth(jepad.HOME_POS, 0.0))
+    res_held = jepad.build_obs_61_from_robot_state(pkt_held, pstate, now_mono=10.08)
+    assert pstate.prev_targets_14 is None and pstate.prev_act_14 is None
     assert pstate.prev_q_rel is not None
     assert np.allclose(res_held.obs_61[20:34], dq0_14, atol=1e-4)
 
@@ -457,30 +466,71 @@ def test_robotd_config_audit_and_lr_symmetry() -> None:
         assert len(sym["warnings"]) == 2, f"Expected both joint-offset & Z_persist asymmetry warnings, got {sym}"
         assert sym["worst_joint"] == "hip_pitch"
 
-    # Empirical walk-ONNX effective action scale check against bundled walk ONNX (if present)
+    # Upstream API v68 PoliciesResult (`slots: [{slot, path}]`) & SubscribeResult (`walk`/`stand`) stand-slot check
+    assert jepad._check_stand_slot_warning({
+        "mode": "walk", "enabled": True,
+        "slots": [
+            {"slot": "walk", "path": "/opt/jepad/models/phoebe_3d_jepa_v2_6_robotd_walk.onnx"},
+            {"slot": "stand", "path": "/opt/robot/stand.onnx"},
+        ],
+    }), "Must warn when upstream PoliciesResult.slots has stand loaded alongside JEPA walk!"
+    assert not jepad._check_stand_slot_warning({
+        "mode": "walk", "enabled": True,
+        "slots": [
+            {"slot": "walk", "path": "/opt/jepad/models/phoebe_3d_jepa_v2_6_robotd_walk.onnx"},
+            {"slot": "stand", "path": "none"},
+        ],
+    }), "Must not warn when stand slot is 'none'!"
+    assert jepad._check_stand_slot_warning({
+        "walk": "phoebe_3d_jepa_v2_6_robotd_walk.onnx", "stand": "stand.onnx",
+    }), "Must warn on SubscribeResult top-level walk/stand keys!"
+
+    # Empirical walk-ONNX effective action scale check via exact upstream robotd IIR wire packets (1.00x healthy & 0.70x crush!)
     walk_p = Path(__file__).resolve().parents[1] / "models" / "phoebe_3d_jepa_v2_6_robotd_walk.onnx"
     if walk_p.exists():
         import onnxruntime as ort
         sess = ort.InferenceSession(str(walk_p), providers=["CPUExecutionProvider"])
         st_dim = int(sess.get_inputs()[1].shape[-1])
-        h_s = np.zeros((1, 1, st_dim), dtype=np.float32)
-        c_s = np.zeros((1, 1, st_dim), dtype=np.float32)
         rng2 = np.random.default_rng(9)
-        obs_seq = np.zeros((65, 61), dtype=np.float32)
-        obs_seq[:, 5] = -1.0
-        obs_seq[:, 48] = 0.22
-        obs_seq[:, 6:20] = rng2.normal(0.0, 0.08, size=(65, 14)).astype(np.float32)
-        # Simulate robotd 3S 0.70x action crush!
-        for t in range(64):
-            act, h_s, c_s = sess.run(["actions", "h_out", "c_out"], {"obs": obs_seq[t : t + 1], "h_in": h_s, "c_in": c_s})
-            obs_seq[t + 1, 34:48] = 0.70 * act[0]
-        fake_log = calibrate.LoadedLog(
-            obs=obs_seq, z_c=np.zeros((65, 34), dtype=np.float32),
-            s_ratio=np.zeros(65, dtype=np.float32), s_raw=np.zeros(65, dtype=np.float32),
-            tau_99=np.ones(65, dtype=np.float32), policy=["walk"] * 65,
-        )
-        sc_res = calibrate.audit_effective_action_scale(fake_log, walk_p, logged_scale=1.0)
-        assert 0.65 <= sc_res["s_eff"] <= 0.75 and sc_res["warnings"], f"Failed to detect 0.70x crush: {sc_res}"
+        q_seq = rng2.normal(0.0, 0.08, size=(65, 14)).astype(np.float32)
+        dq_seq = rng2.normal(0.0, 0.25, size=(65, 14)).astype(np.float32)
+        for s_real, expect_warn in ((1.00, False), (0.70, True)):
+            h_s = np.zeros((1, 1, st_dim), dtype=np.float32)
+            c_s = np.zeros((1, 1, st_dim), dtype=np.float32)
+            last_a = np.zeros(14, dtype=np.float32)
+            y_filt = jepad.HOME_POS.copy()
+            ps = jepad.ObsParserState(action_scale=1.0, iir_invert=True)
+            obs_logged = np.zeros((65, 61), dtype=np.float32)
+            for t in range(65):
+                # Upstream robotd control.rs: build obs with unscaled last_action, infer a_t, emit RobotState(q_t, targets_t)!
+                obs_rt = np.zeros((1, 61), dtype=np.float32)
+                obs_rt[0, 5] = -1.0
+                obs_rt[0, 6:20] = q_seq[t]
+                obs_rt[0, 20:34] = dq_seq[t]
+                obs_rt[0, 34:48] = last_a
+                obs_rt[0, 48] = 0.22
+                act, h_s, c_s = sess.run(["actions", "h_out", "c_out"], {"obs": obs_rt, "h_in": h_s, "c_in": c_s})
+                last_a = act[0].copy()
+                raw_tgt = jepad.HOME_POS + s_real * last_a
+                y_filt = raw_tgt if t == 0 else (jepad.IIR_ALPHA * raw_tgt + (1.0 - jepad.IIR_ALPHA) * y_filt)
+                pkt = {
+                    "t": t * 0.02, "policy": "walk",
+                    "imu": {"gyro": [0.0, 0.0, 0.0], "gravity": [0.0, 0.0, -1.0]},
+                    "safety": {"picked_up": False},
+                    "joints": _ins_mouth(jepad.HOME_POS + q_seq[t], 0.0),
+                    "velocities": _ins_mouth(dq_seq[t], 0.0),
+                    "targets": _ins_mouth(y_filt, 0.0),
+                    "move": {"requested": [0.22, 0.0, 0.0], "applied": [0.22, 0.0, 0.0], "source": "client"},
+                }
+                obs_logged[t] = jepad.build_obs_61_from_robot_state(pkt, ps, now_mono=t * 0.02).obs_61
+            fake_log = calibrate.LoadedLog(
+                obs=obs_logged, z_c=np.zeros((65, 34), dtype=np.float32),
+                s_ratio=np.zeros(65, dtype=np.float32), s_raw=np.zeros(65, dtype=np.float32),
+                tau_99=np.ones(65, dtype=np.float32), policy=["walk"] * 65,
+            )
+            sc_res = calibrate.audit_effective_action_scale(fake_log, walk_p, logged_scale=1.0)
+            assert abs(sc_res["s_eff"] - s_real) < 0.02, f"Expected s_eff~{s_real}, got {sc_res}"
+            assert bool(sc_res["warnings"]) == expect_warn, f"Unexpected warning state for s_real={s_real}: {sc_res}"
 
 
 class TestJepadV68(unittest.TestCase):

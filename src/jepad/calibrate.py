@@ -244,12 +244,16 @@ def audit_effective_action_scale(
         c_st = np.zeros((1, 1, st_dim), dtype=np.float32)
 
     preds = np.zeros((t_len - 1, 14), dtype=np.float32)
+    prev_pred = np.zeros(14, dtype=np.float32)
     for t in range(t_len - 1):
+        obs_in = obs[t : t + 1].copy()
+        obs_in[0, 34:48] = prev_pred
         if stateful:
-            act, h_st, c_st = sess.run(["actions", "h_out", "c_out"], {"obs": obs[t : t + 1], "h_in": h_st, "c_in": c_st})
+            act, h_st, c_st = sess.run(["actions", "h_out", "c_out"], {"obs": obs_in, "h_in": h_st, "c_in": c_st})
             preds[t] = act[0]
         else:
-            preds[t] = sess.run(None, {in0: obs[t : t + 1]})[0][0]
+            preds[t] = sess.run(None, {in0: obs_in})[0][0]
+        prev_pred = preds[t]
 
     wmask = _walk_mask(log, min_ticks=10)[:-1]
     y_obs = obs[1:, 34:48][wmask] * float(logged_scale)

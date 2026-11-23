@@ -107,10 +107,11 @@ def _default_bundled_onnx() -> Path | None:
 
 @dataclass
 class ObsParserState:
-    """Stateful helper for dt-aware velocity fallback, IIR target inversion, and external twist latching."""
+    """Stateful helper for dt-aware velocity fallback, 1-tick IIR target inversion, and external twist latching."""
     prev_q_rel: np.ndarray | None = None
     prev_t_s: float | None = None
     prev_targets_14: np.ndarray | None = None
+    prev_act_14: np.ndarray | None = None
     prev_policy: str = ""
     prev_picked_up: bool = False
     last_external_req: np.ndarray = None  # type: ignore[assignment]
@@ -131,6 +132,7 @@ class ObsParserState:
         self.prev_q_rel = None
         self.prev_t_s = None
         self.prev_targets_14 = None
+        self.prev_act_14 = None
 
 
 @dataclass
@@ -352,6 +354,7 @@ def build_obs_61_from_robot_state(
         pstate.reset_derivatives()
     if (policy and pstate.prev_policy and policy != pstate.prev_policy) or (policy and policy != "walk"):
         pstate.prev_targets_14 = None
+        pstate.prev_act_14 = None
     pstate.prev_policy = policy
     pstate.prev_picked_up = picked
 
@@ -442,7 +445,8 @@ def build_obs_61_from_robot_state(
     pstate.prev_q_rel = obs[6:20].copy()
     pstate.prev_t_s = st_t
 
-    # 5. Last action (invert `robotd` target IIR low-pass & action_scale from top-level 15-element `targets`!)
+    # 5. Last action (upstream `robotd` broadcasts `targets_t` computed from `a_t` alongside `q_t`;
+    #    invert IIR to recover `a_t`, emit `prev_act_14` = `a_{t-1}` into `obs_t[34:48]`, and latch `a_t` for `t+1`!)
     raw_act = params.get("last_actions")
     tgt_raw = params.get("targets") if isinstance(params.get("targets"), list) else (
         servos_dict.get("targets") if servos_dict is not None else None
@@ -455,11 +459,19 @@ def build_obs_61_from_robot_state(
             y_unfilt = (y14 - (1.0 - IIR_ALPHA) * pstate.prev_targets_14) / IIR_ALPHA
         else:
             y_unfilt = y14
-        pstate.prev_targets_14 = y14 if (not policy or policy == "walk") else None
-        obs[34:48] = (y_unfilt - home_pos) / max(1e-4, float(pstate.action_scale))
+        act_cur = (y_unfilt - home_pos) / max(1e-4, float(pstate.action_scale))
+        obs[34:48] = pstate.prev_act_14 if pstate.prev_act_14 is not None else 0.0
+        if not policy or policy == "walk":
+            pstate.prev_targets_14 = y14
+            pstate.prev_act_14 = act_cur
+        else:
+            pstate.prev_targets_14 = None
+            pstate.prev_act_14 = None
     elif isinstance(tgt_raw, dict):
         y14 = np.array([float(tgt_raw.get(n, home_pos[i])) for i, n in enumerate(SERVOS)], dtype=np.float32)
-        obs[34:48] = (y14 - home_pos) / max(1e-4, float(pstate.action_scale))
+        act_cur = (y14 - home_pos) / max(1e-4, float(pstate.action_scale))
+        obs[34:48] = pstate.prev_act_14 if pstate.prev_act_14 is not None else 0.0
+        pstate.prev_act_14 = act_cur if (not policy or policy == "walk") else None
     else:
         obs[34:48] = obs[6:20]
 
@@ -538,6 +550,27 @@ def check_robotd_config(
             "silent -22..-30% action crush on Phoebe's 3S 11.1-12.6V bus -> set voltage_adapt = false!)"
         )
     return warns, (not cfg_vadapt)
+
+
+def _check_stand_slot_warning(res: dict[str, Any]) -> bool:
+    """Inspect `robot.policies` (`slots: [{slot, path}]`) or `robot.subscribe` (`walk`/`stand`) for stand-slot h_in wipe."""
+    slots_map: dict[str, str] = {}
+    slots_raw = res.get("slots")
+    if isinstance(slots_raw, list):
+        for entry in slots_raw:
+            if isinstance(entry, dict) and entry.get("slot"):
+                slots_map[str(entry["slot"]).strip().lower()] = str(entry.get("path") or "").strip()
+    walk_raw = slots_map.get("walk") or str(res.get("walk") or "").strip()
+    stand_raw = slots_map.get("stand") or str(res.get("stand") or "").strip()
+    if "jepa" in walk_raw.lower() and stand_raw.lower() not in ("", "none"):
+        print(
+            f"[jepad WARN] robotd [policy] stand='{stand_raw}' is loaded alongside JEPA walk -> "
+            "h_in will be wiped whenever ||cmd|| <= 0.05! Run: robotctl policy load stand none",
+            file=sys.stderr,
+            flush=True,
+        )
+        return True
+    return False
 
 
 def send_ndjson(sock: socket.socket, obj: dict[str, Any]) -> None:
@@ -685,7 +718,13 @@ def run_daemon(
             )
 
     send_ndjson(s, {"jsonrpc": "2.0", "id": 2, "method": "robot.subscribe", "params": {"hz": 50}})
-    print("[jepad] subscribe ->", rfile.readline().strip(), flush=True)
+    sub_line = rfile.readline().strip()
+    print("[jepad] subscribe ->", sub_line, flush=True)
+    warned_stand_slot = False
+    with contextlib.suppress(json.JSONDecodeError, TypeError):
+        sub_msg = json.loads(sub_line)
+        if isinstance(sub_msg.get("result"), dict):
+            warned_stand_slot = _check_stand_slot_warning(sub_msg["result"])
 
     # Non-blocking live API v68 configuration safety probes (handled asynchronously on reply ids 3 & 4!)
     with contextlib.suppress(OSError):
@@ -723,6 +762,7 @@ def run_daemon(
                 pstate.reset_derivatives()
                 non_walk_ticks = 0
                 last_state_mono = None
+                throttle_active = False
                 prefall_ticks = 0
                 prefall_stopped = False
                 prefall_calm_ticks = 0
@@ -738,16 +778,8 @@ def run_daemon(
             except json.JSONDecodeError:
                 continue
             if msg.get("id") == 3 and isinstance(msg.get("result"), dict):
-                pol_res = msg["result"]
-                walk_slot = str(pol_res.get("walk") or "").lower()
-                stand_slot = str(pol_res.get("stand") or "").strip().lower()
-                if "jepa" in walk_slot and stand_slot not in ("", "none"):
-                    print(
-                        f"[jepad WARN] robotd [policy] stand='{pol_res.get('stand')}' is loaded alongside JEPA walk -> "
-                        "h_in will be wiped whenever ||cmd|| <= 0.05! Run: robotctl policy load stand none",
-                        file=sys.stderr,
-                        flush=True,
-                    )
+                if not warned_stand_slot:
+                    warned_stand_slot = _check_stand_slot_warning(msg["result"])
                 continue
             if msg.get("id") == 4 and isinstance(msg.get("result"), dict):
                 bat = msg["result"].get("battery") or {}
