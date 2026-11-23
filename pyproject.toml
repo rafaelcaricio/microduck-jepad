@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jepad"
+version = "0.2.6"
+description = "Zero-PyTorch 50 Hz Proprioceptive JEPA v2.6 World-Model Sidecar & Stock-robotd Drop-In Tools for Microduck / Phoebe (robotd API v68)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+keywords = ["robotics", "biped", "microduck", "jepa", "world-model", "onnx", "locomotion"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+  "numpy>=1.24",
+  "onnxruntime>=1.17",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+jepad = "jepad.daemon:main"
+jepad-calibrate = "jepad.calibrate:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.data-files]
+"share/jepad/models" = [
+  "models/jepad_encoder_v2_6.onnx",
+  "models/phoebe_3d_jepa_v2_6_robotd_walk.onnx",
+]

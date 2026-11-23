@@ -1,0 +1,372 @@
+"""Test suite for `jepad` v0.2.6 — robotd API v68 protocol, hardware safety interlocks, calibrate & ONNX gates."""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from jepad import calibrate
+from jepad import daemon as jepad
+
+
+def _ins_mouth(v14: np.ndarray, mouth_val: float) -> list[float]:
+    return [float(x) for x in v14[:9]] + [mouth_val] + [float(x) for x in v14[9:]]
+
+
+def test_v68_robot_state_reconstruction_and_dt_fallback() -> None:
+    rng = np.random.default_rng(7)
+    action_scale = 0.9
+    pstate = jepad.ObsParserState(action_scale=action_scale, iir_invert=True)
+
+    q0_14 = jepad.HOME_POS + rng.uniform(-0.15, 0.15, size=14).astype(np.float32)
+    dq0_14 = rng.uniform(-0.8, 0.8, size=14).astype(np.float32)
+    a0_raw = rng.uniform(-0.2, 0.2, size=14).astype(np.float32)
+    y0_14 = jepad.HOME_POS + a0_raw * action_scale
+
+    pkt0 = {
+        "t": 1.00,
+        "policy": "walk",
+        "imu": {"gyro": [0.12, -0.05, 0.31], "gravity": [0.02, -0.04, -0.999]},
+        "safety": {"picked_up": False},
+        "joints": _ins_mouth(q0_14, 0.999),
+        "velocities": _ins_mouth(dq0_14, -7.77),
+        "targets": _ins_mouth(y0_14, 0.888),
+        "move": {"requested": [0.22, 0.01, -0.15], "applied": [0.20, 0.00, -0.12], "source": "padd"},
+        "head": [0.10, -0.08, 0.25, 0.03],
+        "pose": {"z": -0.015, "roll": 0.04, "pitch": -0.06, "active": True},
+    }
+    res0 = jepad.build_obs_61_from_robot_state(pkt0, pstate, now_mono=10.0)
+    obs0 = res0.obs_61
+
+    assert np.allclose(obs0[0:3], [0.12, -0.05, 0.31], atol=1e-5)
+    assert np.allclose(obs0[3:6], [0.02, -0.04, -0.999], atol=1e-5)
+    assert np.allclose(obs0[6:20], q0_14 - jepad.HOME_POS, atol=1e-5)
+    assert np.allclose(obs0[20:34], dq0_14, atol=1e-5)
+    assert np.allclose(obs0[34:48], a0_raw, atol=1e-5)
+    assert np.allclose(obs0[48:51], [0.20, 0.00, -0.12], atol=1e-5)
+    assert np.allclose(obs0[51:55], [0.10, -0.08, 0.25, 0.03], atol=1e-5)
+    assert np.allclose(obs0[55:61], [0.0, 0.0, -0.015, 0.04, -0.06, 0.0], atol=1e-5)
+    assert np.allclose(res0.external_req, [0.22, 0.01, -0.15], atol=1e-5)
+
+    # Lagged frame (dt = 0.04 s = 40 ms) with `velocities: []`: must divide by ACTUAL dt = 0.04, NOT 0.02!
+    dt_lag = 0.04
+    q1_14 = q0_14 + dq0_14 * dt_lag
+    a1_raw = rng.uniform(-0.2, 0.2, size=14).astype(np.float32)
+    y1_filt = jepad.IIR_ALPHA * (jepad.HOME_POS + a1_raw * action_scale) + (1.0 - jepad.IIR_ALPHA) * y0_14
+
+    pkt1 = {
+        "t": 1.00 + dt_lag,
+        "policy": "walk",
+        "imu": {"gyro": [0.10, -0.02, 0.28], "gravity": [0.01, -0.03, -0.999]},
+        "safety": {"picked_up": False},
+        "joints": _ins_mouth(q1_14, -0.555),
+        "velocities": [],
+        "targets": _ins_mouth(y1_filt, 0.444),
+        "move": {"requested": [0.08, 0.0, -0.05], "applied": [0.08, 0.0, -0.05], "source": "jepad"},
+        "head": [0.10, -0.08, 0.25, 0.03],
+    }
+    res1 = jepad.build_obs_61_from_robot_state(pkt1, pstate, now_mono=10.04)
+    assert np.allclose(res1.obs_61[20:34], dq0_14, atol=1e-4)
+    assert np.allclose(res1.obs_61[34:48], a1_raw, atol=1e-5)
+    assert np.allclose(res1.external_req, [0.22, 0.01, -0.15], atol=1e-5)
+
+    # 1-tick `"held"` bus-coast glitch must reset prev_targets_14 WITHOUT zeroing prev_q_rel (no dq=0 spike)!
+    q2_14 = q1_14 + dq0_14 * 0.02
+    pkt_held = dict(pkt1, t=1.06, policy="held", joints=_ins_mouth(q2_14, 0.0), velocities=[], targets=_ins_mouth(jepad.HOME_POS, 0.0))
+    res_held = jepad.build_obs_61_from_robot_state(pkt_held, pstate, now_mono=10.06)
+    assert pstate.prev_targets_14 is None
+    assert pstate.prev_q_rel is not None
+    assert np.allclose(res_held.obs_61[20:34], dq0_14, atol=1e-4)
+
+    # External request TTL expiry (> 0.50 s without non-jepad update) must clear stale external_req!
+    pkt_stale = dict(pkt1, t=1.70, policy="walk")
+    res_stale = jepad.build_obs_61_from_robot_state(pkt_stale, pstate, now_mono=10.70)
+    assert np.allclose(res_stale.external_req, [0.0, 0.0, 0.0], atol=1e-6)
+
+
+def test_calibrate_exact_sraw_roundtrip() -> None:
+    rng = np.random.default_rng(12)
+    true_raws = (0.20 + 0.15 * rng.random(200)).astype(np.float32)
+    expected_tau = float(np.quantile(true_raws[40:], 0.98)) * 1.15
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "flat.jsonl"
+        with p.open("w", encoding="utf-8") as f:
+            for t in range(200):
+                # Deliberately mutate tau_99 mid-run at tick 90 (simulating auto_calibrate_walk!)
+                tau_cur = 0.5344 if t < 90 else 0.3910
+                obs = rng.normal(0.0, 0.05, size=61).astype(np.float32)
+                obs[3:6] = [0.0, 0.0, -1.0]
+                obs[48] = 0.22
+                obs[55:61] = 0.0
+                f.write(json.dumps({
+                    "t": t * 0.02,
+                    "policy": "walk",
+                    "obs": obs.tolist(),
+                    "z_c": rng.normal(0.0, 0.5, size=24).tolist(),
+                    "s_raw": float(true_raws[t]),
+                    "s_ema": float(true_raws[t]),
+                    "tau_99": tau_cur,
+                    "s_ratio": float(true_raws[t] / tau_cur),
+                }) + "\n")
+        log = calibrate.load_log(p)
+        assert log.obs.shape == (200, 61) and log.s_raw is not None
+        warns = calibrate.audit_channels(log.obs, "synthetic_flat")
+        assert not warns
+        cal = calibrate.compute_calibration(log)
+        assert abs(float(cal["rec_tau99"]) - expected_tau) < 1e-4, f"Expected {expected_tau}, got {cal['rec_tau99']}"
+
+
+class _FakeEngine:
+    """Deterministic fake engine to test Unix-socket daemon reflex protocol & safety interlocks."""
+
+    def __init__(self, ratios: list[float]):
+        self.ratios = list(ratios)
+        self.idx = 0
+        self.walk_calibrated = True
+        self.action_scale = 1.0
+        self.home_pos = jepad.HOME_POS.copy()
+        self.zc_dim = 34
+        self.reset_count = 0
+        self.step_count = 0
+
+    def reset(self) -> None:
+        self.reset_count += 1
+
+    def idle_tick(self) -> jepad.JepaTick:
+        return jepad.JepaTick(
+            t_mono=time.monotonic(), surprise_raw=0.0, surprise_ema=0.0, surprise_ratio=0.0,
+            tau_99=0.5, z_drift=0.0, tier="NOMINAL", vel_scale=1.0, infer_ms=0.0,
+            z_c=np.zeros(self.zc_dim, dtype=np.float32),
+        )
+
+    def step(self, obs_61: np.ndarray, cmd_mag: float, picked_up: bool = False, is_walking: bool | None = None) -> jepad.JepaTick:
+        self.step_count += 1
+        r = self.ratios[min(self.idx, len(self.ratios) - 1)]
+        self.idx += 1
+        tier = "PRE_FALL" if r > 2.5 else ("ANOMALY" if r > 1.0 else "NOMINAL")
+        vsc = 0.0 if r > 2.5 else (max(0.35, float(np.exp(-0.65 * (r - 1.0)))) if r > 1.0 else 1.0)
+        return jepad.JepaTick(
+            t_mono=time.monotonic(),
+            surprise_raw=r * 0.5,
+            surprise_ema=r * 0.5,
+            surprise_ratio=r,
+            tau_99=0.5,
+            z_drift=0.2,
+            tier=tier,
+            vel_scale=vsc,
+            infer_ms=0.1,
+            z_c=np.zeros(self.zc_dim, dtype=np.float32),
+        )
+
+
+def test_mock_robotd_socket_prefall_deadman_and_stick_release() -> None:
+    """End-to-end Unix socket test verifying:
+      1) PRE_FALL sends `robot.move {vx:0, vy:0, vyaw:0}` (NEVER id-less `robot.stop`!).
+      2) Hysteresis band `[0.85, 1.0]` sends >=10 Hz keepalive `robot.move` so 500 ms deadman never fires!
+      3) User releasing stick (`requested=[0,0,0]`, `source='padd'`) immediately releases throttle with zero run-on!
+    """
+    # Timeline (31 ticks):
+    #   0..2: PRE_FALL (3.0) -> latches zero robot.move at tick 2
+    #   3..4: elevated (1.5 -> 0.92) -> stays latched at 0.0!
+    #   5..14: 10 consecutive calm ticks (< 0.85 -> 0.50) -> releases cleanly at tick 14!
+    #   15..16: ANOMALY (1.40) -> throttles
+    #   17..25: stays in [0.85, 1.0] hysteresis band (0.92) for 9 ticks -> must send keepalive!
+    #   26..30: user releases stick to [0,0,0] while surprise=1.5 -> must send ZERO move commands!
+    ratios = [3.0, 3.0, 3.0, 1.5, 0.92] + [0.50] * 10 + [1.40, 1.40] + [0.92] * 9 + [1.50] * 5
+    received: list[dict] = []
+
+    with tempfile.TemporaryDirectory() as td:
+        sock_path = os.path.join(td, "robotd.sock")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(1)
+
+        def server_fn() -> None:
+            conn, _ = srv.accept()
+            conn.settimeout(2.0)
+            rf = conn.makefile("r", encoding="utf-8", buffering=1)
+            # Handshake: hello + subscribe
+            h_req = json.loads(rf.readline())
+            conn.sendall((json.dumps({"jsonrpc": "2.0", "id": h_req["id"], "result": {"api_version": 68}}) + "\n").encode())
+            s_req = json.loads(rf.readline())
+            conn.sendall((json.dumps({"jsonrpc": "2.0", "id": s_req["id"], "result": {"ok": True}}) + "\n").encode())
+
+            conn.setblocking(False)
+            buf = b""
+            # Inject a malformed JSON line to prove daemon does NOT crash on partial/corrupt frames!
+            conn.sendall(b"{corrupt_json_line\n")
+            for i in range(len(ratios)):
+                if i < 26:
+                    mv = {"requested": [0.22, 0.0, 0.0], "applied": [0.22, 0.0, 0.0], "source": "client"}
+                else:
+                    mv = {"requested": [0.0, 0.0, 0.0], "applied": [0.0, 0.0, 0.0], "source": "padd"}
+                st = {
+                    "jsonrpc": "2.0",
+                    "method": "robot.state",
+                    "params": {
+                        "t": i * 0.02,
+                        "policy": "walk",
+                        "obs": [0.0] * 5 + [-1.0] + [0.0] * 42 + [mv["applied"][0], 0.0, 0.0] + [0.0] * 10,
+                        "safety": {"picked_up": False},
+                        "move": mv,
+                    },
+                }
+                conn.sendall((json.dumps(st) + "\n").encode())
+                time.sleep(0.008)
+                try:
+                    chunk = conn.recv(65536)
+                    if chunk:
+                        buf += chunk
+                        while b"\n" in buf:
+                            line, buf = buf.split(b"\n", 1)
+                            if line:
+                                obj = json.loads(line.decode())
+                                obj["_tick"] = i
+                                received.append(obj)
+                except BlockingIOError:
+                    pass
+            conn.close()
+            srv.close()
+
+        th = threading.Thread(target=server_fn, daemon=True)
+        th.start()
+
+        eng = _FakeEngine(ratios)
+        jepad.run_daemon(
+            eng, None, sock_path, mode="reflex", govern_move=True,
+            action_scale=1.0, log_out=None, quiet=True,
+        )
+        th.join(timeout=3.0)
+
+    methods = [m.get("method") for m in received]
+    assert "robot.stop" not in methods, f"Id-less robot.stop must NEVER be sent! got {methods}"
+    move_cmds = [m for m in received if m.get("method") == "robot.move"]
+    assert any(m["params"]["vx"] == 0.0 for m in move_cmds), f"Expected zero-vx PRE_FALL brake, got {move_cmds}"
+    # Verify PRE_FALL stayed latched across calm ticks 5..13 and released at tick 14!
+    pre_rel = [m for m in move_cmds if 3 <= m["_tick"] <= 13]
+    assert pre_rel and all(m["params"]["vx"] == 0.0 for m in pre_rel), f"PRE_FALL released early: {pre_rel}"
+    # Verify keepalive fired during the 9-tick [0.85, 1.0] hysteresis band (ticks 17..25)
+    hyst_cmds = [m for m in move_cmds if 17 <= m["_tick"] <= 25]
+    assert len(hyst_cmds) >= 1, f"Expected deadman keepalive in [0.85, 1.0] band, got {move_cmds}"
+    # Verify ZERO move commands sent after user released stick at tick 26!
+    post_release = [m for m in move_cmds if m["_tick"] >= 26]
+    assert not post_release, f"Stick-release run-on detected: {post_release}"
+
+
+def test_jepad_service_config_valid() -> None:
+    svc = (Path(__file__).resolve().parents[1] / "jepad.service").read_text(encoding="utf-8")
+    assert "jepad_encoder_v2_6.onnx" in svc, "jepad.service must reference jepad_encoder_v2_6.onnx!"
+    assert "/opt/jepad/.venv/bin/jepad" in svc
+    assert "MemoryMax=256M" in svc
+
+
+def test_v26_stateful_engine_reset_idempotence() -> None:
+    enc_p = Path(__file__).resolve().parents[1] / "models" / "jepad_encoder_v2_6.onnx"
+    if not enc_p.exists():
+        return
+    eng = jepad.OnnxJepaEngine(enc_p, auto_calibrate_walk=False)
+    assert eng.is_stateful_v26, "Expected v2.6 incremental-ring stateful ONNX!"
+    rng = np.random.default_rng(77)
+    seq = rng.normal(0.0, 0.12, size=(12, 61)).astype(np.float32)
+    seq[:, 5] = -1.0
+    seq[:, 48] = 0.22
+    out1 = [eng.step(seq[i], cmd_mag=0.22, is_walking=True) for i in range(12)]
+    assert out1[-1].z_c.shape == (34,), f"Expected 34-D v2.6 Z_c, got {out1[-1].z_c.shape}"
+    eng.reset()
+    out2 = [eng.step(seq[i], cmd_mag=0.22, is_walking=True) for i in range(12)]
+    assert np.allclose(out1[-1].z_c, out2[-1].z_c, atol=1e-6), "Reset idempotence failed on v2.6 Z_c!"
+    assert abs(out1[-1].surprise_raw - out2[-1].surprise_raw) < 1e-6, "Reset idempotence failed on v2.6 surprise!"
+
+
+def test_v26_daemon_resets_on_pickup_idle_and_nonwalk() -> None:
+    """Verify SYS-P1-1: daemon calls engine.reset() on picked_up enter/exit (skipping mid-air step),
+    on >=3 ticks of non-walk policy (preserving 1-tick `"held"` glitch immunity), and on >0.25s idle gaps!"""
+    events = [
+        ("walk", False, 0.01),
+        ("walk", False, 0.01),
+        ("held", False, 0.01),   # 1-tick held glitch -> MUST NOT reset!
+        ("walk", False, 0.01),
+        ("walk", True, 0.01),    # picked_up enter -> reset #1, MUST NOT call engine.step!
+        ("walk", True, 0.01),    # still picked_up -> MUST NOT call engine.step!
+        ("walk", False, 0.01),   # touchdown exit -> reset #2, resumes step!
+        ("sit", False, 0.01),    # non-walk 1
+        ("sit", False, 0.01),    # non-walk 2
+        ("sit", False, 0.01),    # non-walk 3 -> reset #3!
+        ("walk", False, 0.01),   # resume walk after >=3 non-walk -> reset #4!
+        ("walk", False, 0.32),   # >0.25s idle gap -> reset #5!
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        sock_path = os.path.join(td, "robotd.sock")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(1)
+
+        def server_fn() -> None:
+            conn, _ = srv.accept()
+            rf = conn.makefile("r", encoding="utf-8", buffering=1)
+            h_req = json.loads(rf.readline())
+            conn.sendall((json.dumps({"jsonrpc": "2.0", "id": h_req["id"], "result": {"api_version": 68}}) + "\n").encode())
+            s_req = json.loads(rf.readline())
+            conn.sendall((json.dumps({"jsonrpc": "2.0", "id": s_req["id"], "result": {"ok": True}}) + "\n").encode())
+            t_cur = 0.0
+            for pol, picked, dt_sleep in events:
+                time.sleep(dt_sleep)
+                t_cur += dt_sleep
+                st = {
+                    "jsonrpc": "2.0",
+                    "method": "robot.state",
+                    "params": {
+                        "t": t_cur,
+                        "policy": pol,
+                        "obs": [0.0] * 5 + [-1.0] + [0.0] * 42 + [0.22, 0.0, 0.0] + [0.0] * 10,
+                        "safety": {"picked_up": picked},
+                        "move": {"requested": [0.22, 0.0, 0.0], "applied": [0.22, 0.0, 0.0], "source": "client"},
+                    },
+                }
+                conn.sendall((json.dumps(st) + "\n").encode())
+            time.sleep(0.03)
+            conn.close()
+            srv.close()
+
+        th = threading.Thread(target=server_fn, daemon=True)
+        th.start()
+        eng = _FakeEngine([0.3] * 20)
+        jepad.run_daemon(eng, None, sock_path, mode="shadow", govern_move=False, action_scale=1.0, log_out=None, quiet=True)
+        th.join(timeout=3.0)
+
+    # 12 frames total minus 2 picked_up frames = 10 engine.step() calls; 5 clean resets!
+    assert eng.step_count == 10, f"Expected 10 engine.step calls (skipping 2 picked_up frames), got {eng.step_count}"
+    assert eng.reset_count == 5, f"Expected 5 lifecycle resets (pickup enter/exit, sit>=3, walk resume, >0.25s gap), got {eng.reset_count}"
+
+
+class TestJepadV68(unittest.TestCase):
+    def test_robot_state_reconstruction(self) -> None:
+        test_v68_robot_state_reconstruction_and_dt_fallback()
+
+    def test_calibrate_sraw_roundtrip(self) -> None:
+        test_calibrate_exact_sraw_roundtrip()
+
+    def test_socket_prefall_keepalive_and_stick_release(self) -> None:
+        test_mock_robotd_socket_prefall_deadman_and_stick_release()
+
+    def test_systemd_unit(self) -> None:
+        test_jepad_service_config_valid()
+
+    def test_v26_stateful_reset(self) -> None:
+        test_v26_stateful_engine_reset_idempotence()
+
+    def test_v26_daemon_lifecycle_resets(self) -> None:
+        test_v26_daemon_resets_on_pickup_idle_and_nonwalk()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
