@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import contextlib
 import json
 import math
 import signal
@@ -186,7 +187,7 @@ class OnnxJepaEngine:
 
         self.hist_len = int(meta.get("hist_len", HIST_LEN))
         self.z_slow_dim = int(meta.get("z_persist_dim", meta.get("z_slow_dim", 18)))
-        self.alpha_lp = float(meta.get("alpha_lp", 0.22))
+        self.alpha_lp = float(meta.get("alpha_lp", 0.14))
         self.action_scale = float(meta.get("action_scale", 1.0))
         self.home_pos = HOME_POS.copy()
         if meta.get("default_joint_pos"):
@@ -195,7 +196,7 @@ class OnnxJepaEngine:
                 self.home_pos = np.asarray(vals, dtype=np.float32)
 
         self.tau_99_manual = tau_99 is not None
-        default_tau = float(meta.get("tau_99_stock", meta.get("tau_99", 0.4873)))
+        default_tau = float(meta.get("tau_99_stock", meta.get("tau_99", 0.0691)))
         self.tau_99 = float(tau_99 if tau_99 is not None else default_tau)
         self.auto_calibrate_walk = auto_calibrate_walk and (tau_99 is None)
         self.cal_walk_ticks = max(50, int(cal_walk_ticks))
@@ -268,7 +269,7 @@ class OnnxJepaEngine:
             return
         self.z_pers_lp.fill(0.0)
         feeds["z_pers_prev"] = self.z_pers_lp
-        out0 = dict(zip(self.out_names, self.session.run(self.out_names, feeds)))
+        out0 = dict(zip(self.out_names, self.session.run(self.out_names, feeds), strict=True))
         zc0 = np.asarray(out0["z_c"], dtype=np.float32).reshape(-1)
         zp0 = zc0[: self.z_slow_dim] / max(1e-4, self.alpha_lp)
         if z_in_dim == 2 * self.z_slow_dim:
@@ -284,11 +285,6 @@ class OnnxJepaEngine:
         is_walking: bool | None = None,
     ) -> JepaTick:
         obs = np.asarray(obs_61, dtype=np.float32).reshape(OBS_DIM)
-        if not self.ring:
-            for _ in range(self.hist_len):
-                self.ring.append(obs.copy())
-        else:
-            self.ring.append(obs.copy())
         self.warmup_frames += 1
 
         obs_arr = obs[None, :]                              # (1, 61)
@@ -297,6 +293,11 @@ class OnnxJepaEngine:
             if "freeze_z_slow" in self.in_names:
                 feeds["freeze_z_slow"] = self._frz0
         else:
+            if not self.ring:
+                for _ in range(self.hist_len):
+                    self.ring.append(obs.copy())
+            else:
+                self.ring.append(obs.copy())
             hist_arr = np.stack(self.ring, axis=0)[None, :, :]  # (1, 40, 61)
             feeds = {"hist": hist_arr}
             if "obs" in self.in_names:
@@ -313,7 +314,7 @@ class OnnxJepaEngine:
         t0 = time.perf_counter()
         outs = self.session.run(self.out_names, feeds)
         infer_ms = (time.perf_counter() - t0) * 1000.0
-        out_map = dict(zip(self.out_names, outs))
+        out_map = dict(zip(self.out_names, outs, strict=True))
 
         zc = np.asarray(out_map["z_c"], dtype=np.float32).reshape(-1)
         if self.is_stateful_v26 and "state_out" in out_map:
@@ -558,40 +559,50 @@ def build_obs_61_from_robot_state(
     )
 
 
-class OnnxFastJepaPlanner:
-    """Single-thread ONNX Runtime Fast-JEPA Direct-Outcome Command Planner (~0.04 ms/tick)."""
+def check_robotd_config(
+    expected_action_scale: float = 1.0,
+    toml_paths: tuple[Path, ...] | None = None,
+) -> tuple[list[str], bool]:
+    """Audit two-layer `robotd.toml` (`/etc/robot/robotd.toml` + `/var/lib/robot/robotd.toml`) for
+    the silent 3S Phoebe `-30%` action crush (`action_scale=0.9`, `voltage_adapt=true`).
 
-    def __init__(self, onnx_path: Path):
-        opts = ort.SessionOptions()
-        opts.intra_op_num_threads = 1
-        opts.inter_op_num_threads = 1
-        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        self.session = ort.InferenceSession(str(onnx_path), opts, providers=["CPUExecutionProvider"])
-        self.out_names = [o.name for o in self.session.get_outputs()]
+    Returns `(warnings, voltage_adapt_verified_false)`. Missing or unreadable config files
+    return `([], False)` silently so SSH-forwarded sockets and `DynamicUser=yes` units stay clean.
+    """
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        return [], False
 
-    def plan(
-        self,
-        obs_61: np.ndarray,
-        z_c: np.ndarray,
-        cmd_goal: np.ndarray,
-        surp_ratio: float,
-    ) -> tuple[np.ndarray, float, float, float]:
-        t0 = time.perf_counter()
-        outs = self.session.run(
-            self.out_names,
-            {
-                "obs_48": np.asarray(obs_61[:48], dtype=np.float32)[None, :],
-                "z_c": np.asarray(z_c, dtype=np.float32)[None, :],
-                "cmd_goal": np.asarray(cmd_goal, dtype=np.float32)[None, :],
-                "surp_ratio": np.array([float(surp_ratio)], dtype=np.float32),
-            },
+    paths = toml_paths or (Path("/etc/robot/robotd.toml"), Path("/var/lib/robot/robotd.toml"))
+    policy_cfg: dict[str, Any] = {}
+    found_any = False
+    for p in paths:
+        try:
+            with p.open("rb") as f:
+                data = tomllib.load(f)
+            found_any = True
+            if isinstance(data.get("policy"), dict):
+                policy_cfg.update(data["policy"])
+        except (FileNotFoundError, PermissionError, OSError, ValueError):
+            continue
+    if not found_any:
+        return [], False
+
+    warns: list[str] = []
+    cfg_scale = float(policy_cfg.get("action_scale", 0.9))
+    cfg_vadapt = bool(policy_cfg.get("voltage_adapt", True))
+    if abs(cfg_scale - float(expected_action_scale)) > 1e-3:
+        warns.append(
+            f"robotd.toml [policy].action_scale={cfg_scale:.3f} != ONNX action_scale={expected_action_scale:.3f} "
+            "(upstream robotd ignores ONNX action_scale metadata -> set action_scale = 1.0 for Phoebe!)"
         )
-        ms = (time.perf_counter() - t0) * 1000.0
-        cmd_opt = np.asarray(outs[0], dtype=np.float32).reshape(3)
-        p_goal = float(np.asarray(outs[1]).reshape(-1)[0])
-        p_opt = float(np.asarray(outs[2]).reshape(-1)[0])
-        return cmd_opt, p_goal, p_opt, ms
+    if cfg_vadapt:
+        warns.append(
+            "robotd.toml [policy].voltage_adapt=true (upstream nominal_voltage=7.4V clamped at 9.5V causes a "
+            "silent -22..-30% action crush on Phoebe's 3S 11.1-12.6V bus -> set voltage_adapt = false!)"
+        )
+    return warns, (not cfg_vadapt)
 
 
 def send_ndjson(sock: socket.socket, obj: dict[str, Any]) -> None:
@@ -652,7 +663,13 @@ def run_replay(engine: OnnxJepaEngine, jsonl_path: Path, action_scale: float, ii
     prev_t_s: float | None = None
     with jsonl_path.open("r", encoding="utf-8") as f:
         for line in f:
-            obj = json.loads(line)
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
             st = obj.get("state") or obj.get("params") or (obj if "obs" in obj else None)
             if not isinstance(st, dict):
                 continue
@@ -693,7 +710,6 @@ def run_replay(engine: OnnxJepaEngine, jsonl_path: Path, action_scale: float, ii
 
 def run_daemon(
     engine: OnnxJepaEngine,
-    planner: OnnxFastJepaPlanner | None,
     sock_path: str,
     mode: str,
     govern_move: bool,
@@ -702,6 +718,7 @@ def run_daemon(
     quiet: bool,
     iir_invert: bool = True,
     home_pos: np.ndarray | None = None,
+    voltage_adapt_verified_false: bool = False,
 ) -> None:
     stop = False
 
@@ -720,7 +737,7 @@ def run_daemon(
     send_ndjson(s, {"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {"api_version": API_VERSION, "client": "jepad"}})
     hello_raw = rfile.readline().strip()
     print("[jepad] hello ->", hello_raw, flush=True)
-    try:
+    with contextlib.suppress(ValueError):
         hello_obj = json.loads(hello_raw)
         res = hello_obj.get("result") or {}
         srv_ver = res.get("api_version")
@@ -731,11 +748,14 @@ def run_daemon(
                 file=sys.stderr,
                 flush=True,
             )
-    except ValueError:
-        pass
 
     send_ndjson(s, {"jsonrpc": "2.0", "id": 2, "method": "robot.subscribe", "params": {"hz": 50}})
     print("[jepad] subscribe ->", rfile.readline().strip(), flush=True)
+
+    # Non-blocking live API v68 configuration safety probes (handled asynchronously on reply ids 3 & 4!)
+    with contextlib.suppress(OSError):
+        send_ndjson(s, {"jsonrpc": "2.0", "id": 3, "method": "robot.policies", "params": {}})
+        send_ndjson(s, {"jsonrpc": "2.0", "id": 4, "method": "robot.health", "params": {}})
 
     # Non-fatal 1.0 s poll so relaxed/idle bus NEVER crashes jepad!
     s.settimeout(1.0)
@@ -753,7 +773,6 @@ def run_daemon(
     last_scale = 1.0
     last_send_tick = -999
     tick_i = 0
-    eff_cmd_ema = np.zeros(3, dtype=np.float32)
     warned_padd_race = False
     was_picked_up = False
     non_walk_ticks = 0
@@ -773,12 +792,38 @@ def run_daemon(
                 prefall_stopped = False
                 prefall_calm_ticks = 0
                 continue
+            except (ConnectionResetError, BrokenPipeError):
+                print("[jepad] robotd socket closed", flush=True)
+                break
             if not line:
                 print("[jepad] robotd socket closed", flush=True)
                 break
             try:
                 msg = json.loads(line)
             except json.JSONDecodeError:
+                continue
+            if msg.get("id") == 3 and isinstance(msg.get("result"), dict):
+                pol_res = msg["result"]
+                walk_slot = str(pol_res.get("walk") or "").lower()
+                stand_slot = str(pol_res.get("stand") or "").strip().lower()
+                if "jepa" in walk_slot and stand_slot not in ("", "none"):
+                    print(
+                        f"[jepad WARN] robotd [policy] stand='{pol_res.get('stand')}' is loaded alongside JEPA walk -> "
+                        "h_in will be wiped whenever ||cmd|| <= 0.05! Run: robotctl policy load stand none",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                continue
+            if msg.get("id") == 4 and isinstance(msg.get("result"), dict):
+                bat = msg["result"].get("battery") or {}
+                volts = bat.get("volts") if isinstance(bat, dict) else None
+                if isinstance(volts, (int, float)) and float(volts) > 9.5 and not voltage_adapt_verified_false:
+                    print(
+                        f"[jepad WARN] 3S battery bus detected ({float(volts):.2f} V > 9.5 V) and robotd.toml "
+                        "voltage_adapt=false was not confirmed -> ensure [policy] action_scale=1.0 & voltage_adapt=false!",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 continue
             if msg.get("method") != "robot.state":
                 continue
@@ -815,7 +860,6 @@ def run_daemon(
 
             # Safe velocity governor (NEVER calls `robot.pose {active: true}` while walking!)
             # Gate actuation until walk_calibrated (or explicit --tau99) so initial floor vibration never deadlocks!
-            p_fall_goal = 0.0
             if mode == "reflex" and govern_move and engine.walk_calibrated and not parsed.picked_up and is_walk:
                 ext_req = parsed.external_req
                 ext_mag = float(np.linalg.norm(ext_req))
@@ -838,7 +882,6 @@ def run_daemon(
                     prefall_calm_ticks = 0
                     throttle_active = False
                     last_scale = 1.0
-                    eff_cmd_ema.fill(0.0)
                 else:
                     prefall_ticks = (prefall_ticks + 1) if tk.tier == "PRE_FALL" else 0
                     prefall_calm_ticks = (prefall_calm_ticks + 1) if tk.surprise_ratio < 0.85 else 0
@@ -851,26 +894,6 @@ def run_daemon(
                         last_scale = 0.0
                         _send_move(s, np.zeros(3, dtype=np.float32))
                         last_send_tick = tick_i
-                    elif planner is not None and float(ext_req[0]) >= -0.02 and len(tk.z_c) == 24:
-                        prefall_stopped = False
-                        if tick_i % 2 == 0:
-                            c_opt, p_fall_goal, _, _ = planner.plan(parsed.obs_61, tk.z_c, ext_req, tk.surprise_ratio)
-                            if not throttle_active:
-                                eff_cmd_ema = ext_req.copy()
-                            eff_cmd_ema = 0.65 * eff_cmd_ema + 0.35 * c_opt
-                        gov_cmd = eff_cmd_ema.copy()
-                        if float(np.linalg.norm(gov_cmd - ext_req)) > 0.015:
-                            _send_move(s, gov_cmd)
-                            throttle_active = True
-                            last_send_tick = tick_i
-                        elif throttle_active and tk.surprise_ratio < 0.85 and p_fall_goal < 0.08:
-                            _send_move(s, ext_req)
-                            throttle_active = False
-                            last_send_tick = tick_i
-                        elif throttle_active and (tick_i - last_send_tick) >= DEADMAN_KEEPALIVE_TICKS:
-                            # Keepalive at 10 Hz across hysteresis deadband so robotd 500 ms deadman never triggers!
-                            _send_move(s, gov_cmd)
-                            last_send_tick = tick_i
                     else:
                         prefall_stopped = False
                         if tk.vel_scale < 0.99:
@@ -914,11 +937,11 @@ def run_daemon(
                 )
                 sys.stdout.flush()
     finally:
-        if throttle_active and float(np.linalg.norm(pstate.last_external_req)) > 0.02:
-            try:
+        # Never re-inject velocity on shutdown if PRE_FALL emergency brake is latched or external twist expired!
+        ext_fresh_now = pstate.last_external_t > 0.0 and (time.monotonic() - pstate.last_external_t) <= EXTERNAL_REQ_TTL_S
+        if throttle_active and (not prefall_stopped) and ext_fresh_now and float(np.linalg.norm(pstate.last_external_req)) > 0.02:
+            with contextlib.suppress(OSError):
                 _send_move(s, pstate.last_external_req)
-            except OSError:
-                pass
         if log_f is not None:
             log_f.close()
         s.close()
@@ -926,9 +949,8 @@ def run_daemon(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="jepad — 50 Hz Proprioceptive JEPA Sidecar & Fast-JEPA Command Planner for Microduck / Phoebe.")
+    p = argparse.ArgumentParser(description="jepad — 50 Hz Proprioceptive JEPA v2.6 Sidecar Daemon for Microduck / Phoebe.")
     p.add_argument("--onnx", type=Path, default=None, help="Path to exported JEPA ONNX model (auto-detects bundled model if omitted)")
-    p.add_argument("--planner-onnx", type=Path, default=None, help="Optional Fast-JEPA Direct-Outcome Command Planner ONNX (21 candidates in 1 shot)")
     p.add_argument("--sock", default=DEFAULT_SOCK, help="Path to robotd Unix domain socket")
     p.add_argument("--mode", choices=["shadow", "reflex"], default="shadow", help="shadow = read-only monitor (recommended); reflex = bounded velocity governor")
     p.add_argument("--govern-move", action="store_true", help="In reflex mode, govern robot.move from latched external twist during ANOMALY / brake to 0 on PRE_FALL")
@@ -937,6 +959,8 @@ def main() -> None:
     p.add_argument("--home-pos", type=str, default=None, help="Optional comma-separated 14-float joint home positions (defaults to ONNX metadata)")
     p.add_argument("--tau99", type=float, default=None, help="Override calibrated flat-ground 99th-percentile surprise threshold (disables online auto-cal)")
     p.add_argument("--no-auto-cal", action="store_true", help="Disable online flat-walk tau_99 auto-calibration")
+    p.add_argument("--robotd-toml", type=Path, default=None, help="Optional explicit robotd.toml path for startup safety audit")
+    p.add_argument("--strict-config", action="store_true", help="Exit with code 2 if robotd.toml action_scale / voltage_adapt mismatches ONNX metadata")
     p.add_argument("--log-out", type=Path, default=None, help="Optional JSONL path to log unlabeled 61-D obs + Z_c + raw surprise")
     p.add_argument("--replay", type=Path, default=None, help="Replay an offline .jsonl telemetry session")
     p.add_argument("--self-test", action="store_true", help="Run standalone synthetic benchmark (no robot needed)")
@@ -948,16 +972,6 @@ def main() -> None:
         p.error("No ONNX model found. Pass --onnx <path/to/model.onnx>.")
 
     engine = OnnxJepaEngine(onnx_path, tau_99=args.tau99, auto_calibrate_walk=not args.no_auto_cal)
-    planner = OnnxFastJepaPlanner(args.planner_onnx) if args.planner_onnx is not None else None
-    if planner is not None:
-        pl_zdim = planner.session.get_inputs()[1].shape[-1]
-        if isinstance(pl_zdim, int) and pl_zdim != engine.zc_dim:
-            print(
-                f"[jepad WARN] --planner-onnx expects {pl_zdim}-D z_c, but encoder outputs {engine.zc_dim}-D z_c; "
-                "planner will be bypassed in favor of K=4 Surprise Brake.",
-                file=sys.stderr,
-                flush=True,
-            )
     act_scale = args.action_scale if args.action_scale is not None else engine.action_scale
     home_pos = None
     if args.home_pos:
@@ -968,27 +982,20 @@ def main() -> None:
 
     if args.self_test:
         run_self_test(engine)
-        if planner is not None:
-            obs0 = np.zeros(OBS_DIM, dtype=np.float32)
-            obs0[5] = -1.0
-            pl_zdim = planner.session.get_inputs()[1].shape[-1]
-            z_dim_pl = int(pl_zdim) if isinstance(pl_zdim, int) and pl_zdim > 0 else 24
-            zc0 = np.zeros(z_dim_pl, dtype=np.float32)
-            cg = np.array([0.22, 0.0, 0.0], dtype=np.float32)
-            lats = []
-            for _ in range(200):
-                c_opt, pg, po, ms = planner.plan(obs0, zc0, cg, 1.5)
-                lats.append(ms)
-            print(
-                f"[jepad planner self-test PASS] 21-cand 1-shot p50={np.percentile(lats, 50):.3f} ms, "
-                f"p99={np.percentile(lats, 99):.3f} ms | cmd_opt={np.round(c_opt, 3).tolist()} p_fall={pg:.3f}->{po:.3f}"
-            )
     elif args.replay:
         run_replay(engine, args.replay, act_scale, iir_invert=not args.no_iir_invert, home_pos=home_pos)
     else:
+        toml_paths = (args.robotd_toml,) if args.robotd_toml is not None else None
+        cfg_warns, vadapt_ok = check_robotd_config(expected_action_scale=act_scale, toml_paths=toml_paths)
+        for w in cfg_warns:
+            print(f"[jepad WARN] {w}", file=sys.stderr, flush=True)
+        if cfg_warns and (args.strict_config or (args.mode == "reflex" and args.govern_move)):
+            print("[jepad FATAL] Refusing to start with unsafe robotd.toml configuration (pass --mode shadow without --strict-config to monitor only).", file=sys.stderr, flush=True)
+            sys.exit(2)
         run_daemon(
-            engine, planner, args.sock, args.mode, args.govern_move, act_scale,
+            engine, args.sock, args.mode, args.govern_move, act_scale,
             args.log_out, args.quiet, iir_invert=not args.no_iir_invert, home_pos=home_pos,
+            voltage_adapt_verified_false=vadapt_ok,
         )
 
 

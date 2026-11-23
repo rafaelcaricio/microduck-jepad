@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
-"""jepad-calibrate — Real-to-Sim Shadow Telemetry Analyzer & Threshold Calibrator.
+"""jepad-calibrate — Real-to-Sim Shadow Telemetry Analyzer, L/R Symmetry Auditor & Threshold Calibrator.
 
 Inspects unlabeled `.jsonl` sessions recorded by `jepad --mode shadow --log-out` on real
 Microduck / Phoebe hardware, verifies all 61 observation channels against healthy physical bounds,
-computes exact hardware-calibrated `tau_99` & `z_flat_ref` directly from logged `s_raw` (immune to
-mid-run `auto_calibrate_walk` threshold shifts!), and measures unsupervised floor-cluster
-separability across multiple recorded sessions.
+audits L/R servo-encoder & bilateral `Z_persist` symmetry (catches asymmetric zero-offset before
+it looks like `unseen_sock`!), optionally verifies empirical effective `robotd` action scale against
+the loaded walk ONNX, computes exact hardware-calibrated `tau_99` & `z_flat_ref` directly from
+logged `s_raw`, and measures unsupervised floor-cluster separability across multiple sessions.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
-DEFAULT_SIM_TAU99 = 0.1726  # Legacy fallback ONLY for logs recorded without `s_raw` or `tau_99`
+DEFAULT_SIM_TAU99 = 0.0691  # Shipped v2.6 stock-walk fallback ONLY for legacy logs without `s_raw` or `tau_99`
+LEG_JOINT_NAMES = ("hip_yaw", "hip_roll", "hip_pitch", "knee", "ankle")
 
 
 @dataclass
@@ -39,7 +43,10 @@ def load_log(path: Path) -> LoadedLog:
             line = line.strip()
             if not line:
                 continue
-            d = json.loads(line)
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                continue
             if "obs" not in d or "z_c" not in d:
                 continue
             obs_l.append(d["obs"])
@@ -66,19 +73,27 @@ def load_log(path: Path) -> LoadedLog:
     )
 
 
-def compute_calibration(log: LoadedLog, z_persist_dim: int = 18, fallback_sim_tau99: float = DEFAULT_SIM_TAU99) -> dict[str, float | int | str]:
+def _walk_mask(log: LoadedLog, min_ticks: int = 25) -> np.ndarray:
     obs_f = log.obs
-    walk_mask = np.array(
+    mask = np.array(
         [(p == "walk") or (np.linalg.norm(obs_f[i, 48:51]) > 0.04) for i, p in enumerate(log.policy)],
         dtype=bool,
     )
-    if len(walk_mask) > 40:
-        walk_mask[:40] = False
-    if walk_mask.sum() < 25:
-        walk_mask = np.ones(len(obs_f), dtype=bool)
-        if len(walk_mask) > 40:
-            walk_mask[:40] = False
+    if len(mask) > 40:
+        mask[:40] = False
+    if int(mask.sum()) < min_ticks:
+        mask = np.ones(len(obs_f), dtype=bool)
+        if len(mask) > 40:
+            mask[:40] = False
+    return mask
 
+
+def compute_calibration(
+    log: LoadedLog,
+    z_persist_dim: int = 18,
+    fallback_sim_tau99: float = DEFAULT_SIM_TAU99,
+) -> dict[str, float | int | str]:
+    walk_mask = _walk_mask(log, min_ticks=25)
     if log.s_raw is not None:
         raw_surp = log.s_raw[walk_mask]
         source = "s_raw (exact)"
@@ -135,16 +150,148 @@ def audit_channels(obs: np.ndarray, name: str) -> list[str]:
     return warnings
 
 
+def audit_lr_symmetry(log: LoadedLog) -> dict[str, Any]:
+    """Audit bilateral L/R servo-encoder offset (`q_L + q_R`) and `Z_persist` leg-latent symmetry
+    (`z_c[10:14]` vs `z_c[14:18]`) on upright straight walking (fallback: upright calm standing).
+    """
+    obs = log.obs
+    upright = (-obs[:, 5]) > 0.85
+    straight = upright & (obs[:, 48] > 0.08) & (np.abs(obs[:, 49]) < 0.05) & (np.abs(obs[:, 50]) < 0.10)
+    if len(straight) > 40:
+        straight[:40] = False
+    mask = straight if int(straight.sum()) >= 20 else upright
+    if len(mask) > 40 and int(mask[40:].sum()) >= 10:
+        mask = mask.copy()
+        mask[:40] = False
+    if not np.any(mask):
+        mask = np.ones(len(obs), dtype=bool)
+
+    bias_5 = np.mean(obs[mask, 6:11] + obs[mask, 15:20], axis=0)
+    worst_idx = int(np.argmax(np.abs(bias_5)))
+    max_bias_rad = float(np.abs(bias_5[worst_idx]))
+    max_bias_deg = math.degrees(max_bias_rad)
+
+    leg_z_asym: float | None = None
+    if log.z_c.shape[1] >= 18:
+        z_l = log.z_c[mask, 10:14].mean(axis=0)
+        z_r = log.z_c[mask, 14:18].mean(axis=0)
+        leg_z_asym = float(np.linalg.norm(z_l - z_r))
+
+    warnings: list[str] = []
+    if max_bias_rad > 0.035:
+        warnings.append(
+            f"L/R servo encoder zero offset on {LEG_JOINT_NAMES[worst_idx]}: "
+            f"{bias_5[worst_idx]:+.3f} rad ({math.degrees(float(bias_5[worst_idx])):+.2f} deg > 2.0 deg)"
+        )
+    if leg_z_asym is not None and leg_z_asym > 0.85:
+        warnings.append(
+            f"L/R Z_persist leg asymmetry ||z_L - z_R|| = {leg_z_asym:.2f} (> 0.85) — "
+            "flat floor may read as asymmetric unseen_sock; verify servo encoder zeros!"
+        )
+
+    print(
+        f"=== L/R Mirror Symmetry Audit ({int(mask.sum())} upright ticks) ===\n"
+        f"  Joint q_L+q_R (deg): "
+        + ", ".join(f"{n}={math.degrees(float(b)):+.2f}°" for n, b in zip(LEG_JOINT_NAMES, bias_5, strict=True))
+    )
+    if leg_z_asym is not None:
+        print(f"  Z_persist ||z_L - z_R|| : {leg_z_asym:.3f} (warn > 0.85)")
+    for w in warnings:
+        print(f"  [WARN] {w}")
+    if not warnings:
+        print("  [OK] Bilateral L/R servo zeroing & Z_persist leg latents look symmetric!")
+    return {
+        "n_ticks": int(mask.sum()),
+        "bias_rad": [round(float(x), 4) for x in bias_5],
+        "max_bias_deg": round(max_bias_deg, 2),
+        "worst_joint": LEG_JOINT_NAMES[worst_idx],
+        "leg_z_asym": round(leg_z_asym, 4) if leg_z_asym is not None else None,
+        "warnings": warnings,
+    }
+
+
+def audit_effective_action_scale(
+    log: LoadedLog,
+    walk_onnx: Path,
+    logged_scale: float = 1.0,
+) -> dict[str, Any]:
+    """Empirically estimate `robotd`'s effective action scale by replaying `obs` through the loaded walk ONNX
+    and fitting least-squares `s_eff` against the observed pre-IIR commands `obs[t+1, 34:48] * logged_scale`.
+    Detects silent 3S `-30%` crush (`s_eff ~ 0.70`) even over forwarded sockets without `robotd.toml` access!
+    """
+    import onnxruntime as ort
+
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 1
+    opts.inter_op_num_threads = 1
+    sess = ort.InferenceSession(str(walk_onnx), opts, providers=["CPUExecutionProvider"])
+    in_meta = {i.name: i for i in sess.get_inputs()}
+    meta = sess.get_modelmeta().custom_metadata_map or {}
+    expected_scale = float(meta.get("action_scale", 1.0))
+
+    obs = log.obs
+    t_len = len(obs)
+    if t_len < 10:
+        raise ValueError("Need at least 10 ticks to audit effective action scale")
+
+    stateful = "h_in" in in_meta and "c_in" in in_meta
+    in0 = sess.get_inputs()[0].name
+    h_st = c_st = None
+    if stateful:
+        sh = in_meta["h_in"].shape[-1]
+        st_dim = int(sh) if isinstance(sh, int) and sh > 0 else int(meta.get("state_dim", 4639))
+        h_st = np.zeros((1, 1, st_dim), dtype=np.float32)
+        c_st = np.zeros((1, 1, st_dim), dtype=np.float32)
+
+    preds = np.zeros((t_len - 1, 14), dtype=np.float32)
+    for t in range(t_len - 1):
+        if stateful:
+            act, h_st, c_st = sess.run(["actions", "h_out", "c_out"], {"obs": obs[t : t + 1], "h_in": h_st, "c_in": c_st})
+            preds[t] = act[0]
+        else:
+            preds[t] = sess.run(None, {in0: obs[t : t + 1]})[0][0]
+
+    wmask = _walk_mask(log, min_ticks=10)[:-1]
+    y_obs = obs[1:, 34:48][wmask] * float(logged_scale)
+    a_pred = preds[wmask]
+    denom = float(np.sum(a_pred * a_pred))
+    s_eff = float(np.sum(y_obs * a_pred) / max(1e-8, denom))
+
+    warnings: list[str] = []
+    if abs(s_eff - expected_scale) > 0.10:
+        warnings.append(
+            f"Empirical robotd effective action_scale={s_eff:.3f} deviates from ONNX expected {expected_scale:.3f} "
+            "(~0.70 indicates 3S voltage_adapt=true / action_scale=0.9 crush in robotd.toml!)"
+        )
+    print(f"=== Empirical Walk-ONNX Action Scale Audit ({walk_onnx.name}) ===")
+    print(f"  s_eff={s_eff:.3f} (expected {expected_scale:.3f} ± 0.10 across {int(wmask.sum())} ticks)")
+    for w in warnings:
+        print(f"  [WARN] {w}")
+    if not warnings:
+        print("  [OK] Empirical robotd action scale matches ONNX metadata!")
+    return {
+        "s_eff": round(s_eff, 4),
+        "expected_scale": round(expected_scale, 4),
+        "n_ticks": int(wmask.sum()),
+        "warnings": warnings,
+    }
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="Audit real-Phoebe shadow logs and calibrate hardware tau_99.")
     p.add_argument("--flat", type=Path, required=True, help="Nominal flat-floor walking .jsonl log")
     p.add_argument("--compare", type=Path, nargs="*", default=[], help="Optional extra floor logs (rug, ramp, slippery, etc.)")
+    p.add_argument("--walk-onnx", type=Path, default=None, help="Optional walk ONNX to empirically verify robotd action_scale")
+    p.add_argument("--logged-scale", type=float, default=1.0, help="action_scale used by jepad when recording the log (default 1.0)")
     p.add_argument("--z-persist-dim", type=int, default=18, help="Persistent context prefix dim (18 for v2.x)")
     p.add_argument("--sim-tau99", type=float, default=DEFAULT_SIM_TAU99, help="Fallback sim tau_99 ONLY for legacy logs without `s_raw`")
     args = p.parse_args()
 
     flat_log = load_log(args.flat)
     audit_channels(flat_log.obs, args.flat.name)
+    audit_lr_symmetry(flat_log)
+    if args.walk_onnx is not None:
+        audit_effective_action_scale(flat_log, args.walk_onnx, logged_scale=args.logged_scale)
     cal = compute_calibration(flat_log, z_persist_dim=args.z_persist_dim, fallback_sim_tau99=args.sim_tau99)
 
     print(f"\n=== Recommended Real-Hardware Calibration ({cal['n_walk_ticks']} walking ticks | {cal['source']}) ===")
@@ -155,24 +302,13 @@ def main() -> None:
 
     if args.compare:
         print("\n=== Unsupervised Floor Separability (Nearest-Centroid on Z_persist, Zero Labels!) ===")
-        obs_f = flat_log.obs
-        walk_mask = np.array([(pol == "walk") or (np.linalg.norm(obs_f[i, 48:51]) > 0.04) for i, pol in enumerate(flat_log.policy)], dtype=bool)
-        if len(walk_mask) > 40:
-            walk_mask[:40] = False
-        if walk_mask.sum() < 25:
-            walk_mask = np.ones(len(obs_f), dtype=bool)
-            if len(walk_mask) > 40:
-                walk_mask[:40] = False
+        walk_mask = _walk_mask(flat_log, min_ticks=25)
         z_ref = flat_log.z_c[walk_mask, : args.z_persist_dim].mean(axis=0)
         datasets = [(args.flat.stem, flat_log.z_c[walk_mask, : args.z_persist_dim])]
         for cp in args.compare:
             clog = load_log(cp)
             audit_channels(clog.obs, cp.name)
-            wm = np.array([(pol == "walk") or (np.linalg.norm(clog.obs[i, 48:51]) > 0.04) for i, pol in enumerate(clog.policy)], dtype=bool)
-            if len(wm) > 40:
-                wm[:40] = False
-            if wm.sum() < 10:
-                wm = np.ones(len(clog.obs), dtype=bool)
+            wm = _walk_mask(clog, min_ticks=25)
             datasets.append((cp.stem, clog.z_c[wm, : args.z_persist_dim]))
 
         centroids = np.stack([z.mean(axis=0) for _, z in datasets], axis=0)

@@ -149,6 +149,8 @@ class _FakeEngine:
         )
 
     def step(self, obs_61: np.ndarray, cmd_mag: float, picked_up: bool = False, is_walking: bool | None = None) -> jepad.JepaTick:
+        assert obs_61.shape == (61,), f"Expected 61-D obs, got {obs_61.shape}"
+        assert cmd_mag >= 0.0 and not picked_up and is_walking in (None, True, False)
         self.step_count += 1
         r = self.ratios[min(self.idx, len(self.ratios) - 1)]
         self.idx += 1
@@ -242,7 +244,7 @@ def test_mock_robotd_socket_prefall_deadman_and_stick_release() -> None:
 
         eng = _FakeEngine(ratios)
         jepad.run_daemon(
-            eng, None, sock_path, mode="reflex", govern_move=True,
+            eng, sock_path, mode="reflex", govern_move=True,
             action_scale=1.0, log_out=None, quiet=True,
         )
         th.join(timeout=3.0)
@@ -272,7 +274,7 @@ def test_jepad_service_config_valid() -> None:
 def test_v26_stateful_engine_reset_idempotence() -> None:
     enc_p = Path(__file__).resolve().parents[1] / "models" / "jepad_encoder_v2_6.onnx"
     if not enc_p.exists():
-        return
+        raise unittest.SkipTest(f"Bundled encoder ONNX missing: {enc_p}")
     eng = jepad.OnnxJepaEngine(enc_p, auto_calibrate_walk=False)
     assert eng.is_stateful_v26, "Expected v2.6 incremental-ring stateful ONNX!"
     rng = np.random.default_rng(77)
@@ -340,12 +342,145 @@ def test_v26_daemon_resets_on_pickup_idle_and_nonwalk() -> None:
         th = threading.Thread(target=server_fn, daemon=True)
         th.start()
         eng = _FakeEngine([0.3] * 20)
-        jepad.run_daemon(eng, None, sock_path, mode="shadow", govern_move=False, action_scale=1.0, log_out=None, quiet=True)
+        jepad.run_daemon(eng, sock_path, mode="shadow", govern_move=False, action_scale=1.0, log_out=None, quiet=True)
         th.join(timeout=3.0)
 
     # 12 frames total minus 2 picked_up frames = 10 engine.step() calls; 5 clean resets!
     assert eng.step_count == 10, f"Expected 10 engine.step calls (skipping 2 picked_up frames), got {eng.step_count}"
     assert eng.reset_count == 5, f"Expected 5 lifecycle resets (pickup enter/exit, sit>=3, walk resume, >0.25s gap), got {eng.reset_count}"
+
+
+def test_prefall_shutdown_does_not_reinject_velocity() -> None:
+    """Verify daemon `finally:` NEVER re-injects forward velocity if killed while PRE_FALL brake is latched!"""
+    ratios = [3.0, 3.0, 3.0, 3.0, 3.0]
+    received: list[dict] = []
+    with tempfile.TemporaryDirectory() as td:
+        sock_path = os.path.join(td, "robotd.sock")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(1)
+
+        def server_fn() -> None:
+            conn, _ = srv.accept()
+            conn.settimeout(2.0)
+            rf = conn.makefile("r", encoding="utf-8", buffering=1)
+            h_req = json.loads(rf.readline())
+            conn.sendall((json.dumps({"jsonrpc": "2.0", "id": h_req["id"], "result": {"api_version": 68}}) + "\n").encode())
+            s_req = json.loads(rf.readline())
+            conn.sendall((json.dumps({"jsonrpc": "2.0", "id": s_req["id"], "result": {"ok": True}}) + "\n").encode())
+            conn.setblocking(False)
+            buf = b""
+            for i in range(len(ratios)):
+                st = {
+                    "jsonrpc": "2.0",
+                    "method": "robot.state",
+                    "params": {
+                        "t": i * 0.02,
+                        "policy": "walk",
+                        "obs": [0.0] * 5 + [-1.0] + [0.0] * 42 + [0.25, 0.0, 0.0] + [0.0] * 10,
+                        "safety": {"picked_up": False},
+                        "move": {"requested": [0.25, 0.0, 0.0], "applied": [0.25, 0.0, 0.0], "source": "client"},
+                    },
+                }
+                conn.sendall((json.dumps(st) + "\n").encode())
+                time.sleep(0.01)
+                try:
+                    chunk = conn.recv(65536)
+                    if chunk:
+                        buf += chunk
+                        while b"\n" in buf:
+                            line, buf = buf.split(b"\n", 1)
+                            if line:
+                                received.append(json.loads(line.decode()))
+                except BlockingIOError:
+                    pass
+            # Close server while PRE_FALL is latched -> triggers daemon shutdown finally block!
+            conn.shutdown(socket.SHUT_WR)
+            time.sleep(0.05)
+            try:
+                chunk = conn.recv(65536)
+                if chunk:
+                    buf += chunk
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        if line:
+                            received.append(json.loads(line.decode()))
+            except BlockingIOError:
+                pass
+            conn.close()
+            srv.close()
+
+        th = threading.Thread(target=server_fn, daemon=True)
+        th.start()
+        eng = _FakeEngine(ratios)
+        jepad.run_daemon(eng, sock_path, mode="reflex", govern_move=True, action_scale=1.0, log_out=None, quiet=True)
+        th.join(timeout=3.0)
+
+    move_cmds = [m for m in received if m.get("method") == "robot.move"]
+    assert move_cmds, "Expected PRE_FALL zero-velocity robot.move commands"
+    assert all(m["params"]["vx"] == 0.0 for m in move_cmds), f"Shutdown re-injected non-zero velocity under PRE_FALL! {move_cmds}"
+
+
+def test_robotd_config_audit_and_lr_symmetry() -> None:
+    """Verify 3S `robotd.toml` config checker, corrupt JSONL skip, L/R mirror asymmetry & effective scale checks."""
+    with tempfile.TemporaryDirectory() as td:
+        p_bad = Path(td) / "bad_robotd.toml"
+        p_bad.write_text("[policy]\naction_scale = 0.9\nvoltage_adapt = true\n", encoding="utf-8")
+        warns_bad, v_ok_bad = jepad.check_robotd_config(expected_action_scale=1.0, toml_paths=(p_bad,))
+        assert len(warns_bad) == 2 and not v_ok_bad, f"Expected 2 config warnings, got {warns_bad}"
+
+        p_good = Path(td) / "good_robotd.toml"
+        p_good.write_text("[policy]\naction_scale = 1.0\nvoltage_adapt = false\n", encoding="utf-8")
+        warns_good, v_ok_good = jepad.check_robotd_config(expected_action_scale=1.0, toml_paths=(p_good,))
+        assert not warns_good and v_ok_good, f"Expected clean config, got {warns_good}"
+
+        # Synthetic +3 deg left-hip-pitch offset & bilateral Z_persist asymmetry + trailing truncated JSON line!
+        log_p = Path(td) / "asym.jsonl"
+        rng = np.random.default_rng(5)
+        with log_p.open("w", encoding="utf-8") as f:
+            for t in range(100):
+                obs = np.zeros(61, dtype=np.float32)
+                obs[5] = -1.0
+                obs[48] = 0.22
+                obs[6 + 2] = 0.055  # +3.15 deg unmirrored offset on left_hip_pitch!
+                z_c = np.zeros(34, dtype=np.float32)
+                z_c[10:14] = [0.8, 0.0, 0.0, 0.0]
+                z_c[14:18] = [-0.4, 0.0, 0.0, 0.0]
+                f.write(json.dumps({
+                    "t": t * 0.02, "policy": "walk", "obs": obs.tolist(),
+                    "z_c": z_c.tolist(), "s_raw": float(0.04 + 0.01 * rng.random()), "s_ratio": 0.5, "tau_99": 0.07,
+                }) + "\n")
+            f.write("{truncated_ctrl_c_line\n")
+        log = calibrate.load_log(log_p)
+        assert len(log.obs) == 100
+        sym = calibrate.audit_lr_symmetry(log)
+        assert len(sym["warnings"]) == 2, f"Expected both joint-offset & Z_persist asymmetry warnings, got {sym}"
+        assert sym["worst_joint"] == "hip_pitch"
+
+    # Empirical walk-ONNX effective action scale check against bundled walk ONNX (if present)
+    walk_p = Path(__file__).resolve().parents[1] / "models" / "phoebe_3d_jepa_v2_6_robotd_walk.onnx"
+    if walk_p.exists():
+        import onnxruntime as ort
+        sess = ort.InferenceSession(str(walk_p), providers=["CPUExecutionProvider"])
+        st_dim = int(sess.get_inputs()[1].shape[-1])
+        h_s = np.zeros((1, 1, st_dim), dtype=np.float32)
+        c_s = np.zeros((1, 1, st_dim), dtype=np.float32)
+        rng2 = np.random.default_rng(9)
+        obs_seq = np.zeros((65, 61), dtype=np.float32)
+        obs_seq[:, 5] = -1.0
+        obs_seq[:, 48] = 0.22
+        obs_seq[:, 6:20] = rng2.normal(0.0, 0.08, size=(65, 14)).astype(np.float32)
+        # Simulate robotd 3S 0.70x action crush!
+        for t in range(64):
+            act, h_s, c_s = sess.run(["actions", "h_out", "c_out"], {"obs": obs_seq[t : t + 1], "h_in": h_s, "c_in": c_s})
+            obs_seq[t + 1, 34:48] = 0.70 * act[0]
+        fake_log = calibrate.LoadedLog(
+            obs=obs_seq, z_c=np.zeros((65, 34), dtype=np.float32),
+            s_ratio=np.zeros(65, dtype=np.float32), s_raw=np.zeros(65, dtype=np.float32),
+            tau_99=np.ones(65, dtype=np.float32), policy=["walk"] * 65,
+        )
+        sc_res = calibrate.audit_effective_action_scale(fake_log, walk_p, logged_scale=1.0)
+        assert 0.65 <= sc_res["s_eff"] <= 0.75 and sc_res["warnings"], f"Failed to detect 0.70x crush: {sc_res}"
 
 
 class TestJepadV68(unittest.TestCase):
@@ -366,6 +501,12 @@ class TestJepadV68(unittest.TestCase):
 
     def test_v26_daemon_lifecycle_resets(self) -> None:
         test_v26_daemon_resets_on_pickup_idle_and_nonwalk()
+
+    def test_prefall_shutdown_safety(self) -> None:
+        test_prefall_shutdown_does_not_reinject_velocity()
+
+    def test_robotd_config_lr_sym_and_scale(self) -> None:
+        test_robotd_config_audit_and_lr_symmetry()
 
 
 if __name__ == "__main__":

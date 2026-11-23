@@ -24,11 +24,30 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "ruff>=0.8", "vulture>=2.11"]
 
 [project.scripts]
 jepad = "jepad.daemon:main"
 jepad-calibrate = "jepad.calibrate:main"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 140
+
+[tool.ruff.lint]
+select = [
+  "F",
+  "W",
+  "B",
+  "ARG",
+  "PIE",
+  "SIM",
+  "RET",
+  "RUF100",
+  "E711",
+  "E712",
+  "E731",
+]
 
 [tool.setuptools]
 package-dir = {"" = "src"}
