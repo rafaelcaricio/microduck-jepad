@@ -15,8 +15,8 @@ pip install -e .
 ```
 
 The `models/` folder bundles both verified `v2.6` incremental-ring CPU ONNX graphs (`3.61 MB` total):
-- `models/phoebe_3d_jepa_v2_6_robotd_walk.onnx` (`2.63 MB`, **`0.631 ms/tick`** on 1 CPU thread — **drop-in stock-`robotd` walk policy!**)
-- `models/jepad_encoder_v2_6.onnx` (`0.98 MB`, **`0.424 ms/tick`** on 1 CPU thread — **slim encoder for `jepad` shadow/reflex**)
+- `models/phoebe_3d_jepa_v2_6_robotd_walk.onnx` (`2.63 MB`, **`0.622 ms/tick`** on 1 CPU thread — **drop-in stock-`robotd` walk policy!**)
+- `models/jepad_encoder_v2_6.onnx` (`0.98 MB`, **`0.428 ms/tick`** on 1 CPU thread — **slim encoder for `jepad` shadow/reflex**)
 
 ---
 
