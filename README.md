@@ -163,7 +163,7 @@ Instead of reconstructing raw noisy sensors, the world model trains a **Joint-Em
 At runtime, a 4-tick FIFO cache stores past latent states and actions. On tick `t`, `Z_dyn(t)` is compared against predictions made from `t - 1` (`20 ms`) and `t - 4` (`80 ms`):
 
 - **Anomaly detection (`jepad --mode reflex`):** Exported scalar `surprise` is the hard `min_k` `80 ms` prediction MSE across the `K = 4` routes, achieving `~4.4×` separation between nominal flat walking and unseen OOD disturbances with zero future leakage.
-- **Closed-loop role:** Controlled ablations (see [docs/BENCHMARKS.md](docs/BENCHMARKS.md)) show that in steady-state GPU MuJoCo benchmarks, most closed-loop survival gain is already carried by `(Z_persist, Z_dyn, gait-phase fast_head)`, while the causal innovation features (`e_1`, softmin `e_4`, scalar `s_1 / s_4`) serve primarily as the low-latency anomaly detector in `jepad` and improve hardware-IIR robustness on unseen CPU simulator disturbances.
+- **Closed-loop role:** Controlled ablations (see [docs/BENCHMARKS.md](docs/BENCHMARKS.md)) show that in steady-state GPU MuJoCo benchmarks, most closed-loop survival gain is already carried by `(Z_persist, Z_dyn, gait-phase fast_head)`, while the causal innovation predictors provide the proven low-latency anomaly detector in `jepad` (`~4.4×` separation) and offline zero-reward sensor calibration (with the full JEPA policy achieving `92%` survival under hardware-IIR CPU MuJoCo stress in Table 2).
 
 ### 4. Zero-Harm Dual-Rate Adaptive Controller
 

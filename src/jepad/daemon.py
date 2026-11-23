@@ -550,18 +550,18 @@ def check_robotd_config(
     if abs(cfg_scale - float(expected_action_scale)) > 1e-3:
         warns.append(
             f"robotd.toml [policy].action_scale={cfg_scale:.3f} != ONNX action_scale={expected_action_scale:.3f} "
-            "(upstream robotd ignores ONNX action_scale metadata -> set action_scale = 1.0 for Phoebe!)"
+            f"(upstream robotd ignores ONNX action_scale metadata -> set action_scale = {expected_action_scale:.3f} to match the loaded policy!)"
         )
     if cfg_vadapt:
         warns.append(
             "robotd.toml [policy].voltage_adapt=true (upstream nominal_voltage=7.4V clamped at 9.5V causes a "
-            "silent -22..-30% action crush on Phoebe's 3S 11.1-12.6V bus -> set voltage_adapt = false!)"
+            "silent -22..-30% action crush on 3S 11.1-12.6V buses -> set voltage_adapt = false for 3S builds!)"
         )
     return warns, (not cfg_vadapt)
 
 
 def _is_stateful_adaptive_walk_path(walk_raw: str) -> bool:
-    """Detect whether a loaded walk policy is a stateful adaptive ONNX (by inspecting ONNX inputs/metadata
+    """Detect whether a loaded walk policy is a stateful adaptive JEPA ONNX (by inspecting ONNX metadata
     when accessible on disk, falling back to filename markers for remote/virtual paths)."""
     if not walk_raw:
         return False
@@ -572,9 +572,10 @@ def _is_stateful_adaptive_walk_path(walk_raw: str) -> bool:
             opts.intra_op_num_threads = 1
             opts.inter_op_num_threads = 1
             sess = ort.InferenceSession(str(p), opts, providers=["CPUExecutionProvider"])
-            in_names = {i.name for i in sess.get_inputs()}
             meta = sess.get_modelmeta().custom_metadata_map or {}
-            return ("h_in" in in_names) or ("export_kind" in meta) or ("jepa_sidecar" in meta)
+            export_kind = str(meta.get("export_kind", "")).lower()
+            jepa_sidecar = str(meta.get("jepa_sidecar", "0")).strip()
+            return ("jepa" in export_kind) or ("adaptive" in export_kind) or (jepa_sidecar not in ("", "0"))
     low = walk_raw.lower()
     return ("jepa" in low) or ("adaptive_walk" in low)
 
