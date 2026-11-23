@@ -1,14 +1,15 @@
 [Unit]
-Description=jepad — Proprioceptive JEPA v2.6 World-Model Sidecar Daemon for Microduck / Phoebe
+Description=jepad — Proprioceptive JEPA World-Model Sidecar Daemon for Microduck
 After=robotd.service
 Wants=robotd.service
+PartOf=robotd.service
 
 [Service]
 Type=simple
 DynamicUser=yes
 SupplementaryGroups=robot
 ExecStart=/opt/jepad/.venv/bin/jepad --onnx /opt/jepad/models/jepad_encoder_v2_6.onnx --sock /run/robotd.sock --mode shadow --quiet
-Restart=on-failure
+Restart=always
 RestartSec=2
 Nice=5
 CPUQuota=15%

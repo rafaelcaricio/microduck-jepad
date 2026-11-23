@@ -1,23 +1,19 @@
 #!/usr/bin/env python3
-"""jepad — Proprioceptive JEPA Sidecar Daemon for Microduck / Phoebe (`robotd` API v68).
+"""jepad — Proprioceptive JEPA Sidecar Daemon for Microduck-Class Bipedal Robots (`robotd` API v68).
 
 An open-source, zero-PyTorch (NumPy + ONNX Runtime) 50 Hz sidecar daemon that connects
-directly to Microduck's `/run/robotd.sock` (NDJSON JSON-RPC 2.0, API v68) without
-modifying or recompiling `robotd`.
+directly to `/run/robotd.sock` (NDJSON JSON-RPC 2.0, API v68) without modifying or
+recompiling `robotd`.
 
-IMPORTANT DEPLOYMENT NOTE (v0.2.6):
-  - For FULL closed-loop adaptive locomotion (Zero-Harm Dual-Rate Proprioceptive JEPA v2.6
-    World Model: Frozen Symmetric Trunk + Dual-Rate `Z_persist(18) + Z_dyn(16)` + Causal
-    `20 ms / 80 ms` Softmin Innovation + Exact 2-Batch L/R Mirror), stock upstream `robotd`
-    (`duck-control/src/policy.rs:606-685`) natively executes stateful 3-input/3-output ONNX
-    policies (`obs, h_in, c_in -> actions, h_out, c_out`). Load
-    `models/phoebe_3d_jepa_v2_6_robotd_walk.onnx` directly via `robotctl policy load walk ...`
-    (with `robotctl policy load stand none`, `action_scale = 1.0`, `voltage_adapt = false`
-    on Phoebe's 3S 12V bus — see `docs/HARDWARE_BRINGUP.md`!) and run `jepad --mode shadow`
-    for live observability & logging!
-  - `--mode reflex --govern-move` is also supported (speed-aware K=4 surprise braking with
-    verified API v68 `robot.move` zero braking, 10 Hz hysteresis keepalive, clean calm-recovery
-    PRE_FALL latch, and deadman/stick-release safety interlocks).
+DEPLOYMENT MODES:
+  - Full closed-loop adaptive locomotion: stock upstream `robotd` natively executes stateful
+    3-input/3-output ONNX policies (`obs, h_in, c_in -> actions, h_out, c_out`). Load your
+    robot's exported adaptive walk policy via `robotctl policy load walk ...` (with
+    `robotctl policy load stand none`, see `docs/HARDWARE_BRINGUP.md`) and run
+    `jepad --mode shadow` for live observability & logging.
+  - Reflex sidecar (`--mode reflex --govern-move`): speed-aware causal surprise braking over
+    `/run/robotd.sock` with zero-velocity `PRE_FALL` latch, 10 Hz hysteresis keepalive, and
+    deadman/stick-release safety interlocks (requires no concurrent 50 Hz joystick writer).
 """
 from __future__ import annotations
 
@@ -25,6 +21,7 @@ import argparse
 import contextlib
 import json
 import math
+import select
 import signal
 import socket
 import sys
@@ -93,10 +90,7 @@ def _default_bundled_onnx() -> Path | None:
         Path("/opt/jepad/models"),
         Path.cwd() / "models",
     ]
-    names = (
-        "jepad_encoder_v2_6.onnx",
-        "phoebe_3d_jepa_v2_6_playground.onnx",
-    )
+    names = ("jepad_encoder_v2_6.onnx",)
     for root in roots:
         for name in names:
             c = root / name
@@ -198,6 +192,7 @@ class OnnxJepaEngine:
 
         self.tau_99_manual = tau_99 is not None
         default_tau = float(meta.get("tau_99_stock", meta.get("tau_99", 0.0691)))
+        self.base_tau_99 = default_tau
         self.tau_99 = float(tau_99 if tau_99 is not None else default_tau)
         self.auto_calibrate_walk = auto_calibrate_walk and (tau_99 is None)
         self.cal_walk_ticks = max(50, int(cal_walk_ticks))
@@ -282,7 +277,16 @@ class OnnxJepaEngine:
                 self.z_flat_ref = np.mean(self.walk_cal_zs, axis=0).astype(np.float32)
                 if self.auto_calibrate_walk:
                     emp_q98 = float(np.quantile(self.walk_cal_surps, 0.98)) * 1.15
-                    self.tau_99 = max(0.5 * self.tau_99, emp_q98)
+                    lo_tau = 0.5 * self.base_tau_99
+                    hi_tau = 2.0 * self.base_tau_99
+                    if emp_q98 > hi_tau:
+                        print(
+                            f"\n[jepad WARN] Auto-calibrated tau_99 ({emp_q98:.4f}) exceeded 2x nominal ({hi_tau:.4f}); "
+                            "clamping to 2x (calibrate on a calm flat floor or pass explicit --tau99).",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    self.tau_99 = float(np.clip(emp_q98, lo_tau, hi_tau))
                 self.walk_calibrated = True
 
         z_drift = float(np.linalg.norm(z_pers - self.z_flat_ref)) if self.z_flat_ref is not None else 0.0
@@ -531,8 +535,12 @@ def check_robotd_config(
             found_any = True
             if isinstance(data.get("policy"), dict):
                 policy_cfg.update(data["policy"])
-        except (FileNotFoundError, PermissionError, OSError, ValueError):
+        except FileNotFoundError:
             continue
+        except (PermissionError, OSError, ValueError):
+            # An existing config/override layer could not be read -> treat config as unverified
+            # rather than silently falling back to 2S defaults and causing false FATAL exits!
+            return [], False
     if not found_any:
         return [], False
 
@@ -552,6 +560,25 @@ def check_robotd_config(
     return warns, (not cfg_vadapt)
 
 
+def _is_stateful_adaptive_walk_path(walk_raw: str) -> bool:
+    """Detect whether a loaded walk policy is a stateful adaptive ONNX (by inspecting ONNX inputs/metadata
+    when accessible on disk, falling back to filename markers for remote/virtual paths)."""
+    if not walk_raw:
+        return False
+    p = Path(walk_raw)
+    if p.is_file():
+        with contextlib.suppress(Exception):
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = 1
+            opts.inter_op_num_threads = 1
+            sess = ort.InferenceSession(str(p), opts, providers=["CPUExecutionProvider"])
+            in_names = {i.name for i in sess.get_inputs()}
+            meta = sess.get_modelmeta().custom_metadata_map or {}
+            return ("h_in" in in_names) or ("export_kind" in meta) or ("jepa_sidecar" in meta)
+    low = walk_raw.lower()
+    return ("jepa" in low) or ("adaptive_walk" in low)
+
+
 def _check_stand_slot_warning(res: dict[str, Any]) -> bool:
     """Inspect `robot.policies` (`slots: [{slot, path}]`) or `robot.subscribe` (`walk`/`stand`) for stand-slot h_in wipe."""
     slots_map: dict[str, str] = {}
@@ -562,15 +589,54 @@ def _check_stand_slot_warning(res: dict[str, Any]) -> bool:
                 slots_map[str(entry["slot"]).strip().lower()] = str(entry.get("path") or "").strip()
     walk_raw = slots_map.get("walk") or str(res.get("walk") or "").strip()
     stand_raw = slots_map.get("stand") or str(res.get("stand") or "").strip()
-    if "jepa" in walk_raw.lower() and stand_raw.lower() not in ("", "none"):
+    if _is_stateful_adaptive_walk_path(walk_raw) and stand_raw.lower() not in ("", "none"):
         print(
-            f"[jepad WARN] robotd [policy] stand='{stand_raw}' is loaded alongside JEPA walk -> "
+            f"[jepad WARN] robotd [policy] stand='{stand_raw}' is loaded alongside stateful adaptive walk -> "
             "h_in will be wiped whenever ||cmd|| <= 0.05! Run: robotctl policy load stand none",
             file=sys.stderr,
             flush=True,
         )
         return True
     return False
+
+
+class _NdjsonLineReader:
+    """Non-corrupting `select` + `recv` NDJSON line reader.
+
+    Unlike CPython's `socket.makefile().readline()` with `settimeout()`, timeouts here
+    NEVER taint the underlying stream, so idle pauses > 1 s recover cleanly forever.
+    """
+
+    def __init__(self, sock: socket.socket):
+        self._sock = sock
+        self._buf = bytearray()
+        self._eof = False
+
+    def readline(self, timeout_s: float) -> str:
+        deadline = time.monotonic() + float(timeout_s)
+        while True:
+            nl = self._buf.find(b"\n")
+            if nl != -1:
+                line = bytes(self._buf[: nl + 1])
+                del self._buf[: nl + 1]
+                return line.decode("utf-8", errors="replace")
+            if self._eof:
+                if self._buf:
+                    line = bytes(self._buf)
+                    self._buf.clear()
+                    return line.decode("utf-8", errors="replace")
+                return ""
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise TimeoutError("socket read timed out")
+            ready, _, _ = select.select([self._sock], [], [], rem)
+            if not ready:
+                raise TimeoutError("socket read timed out")
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                self._eof = True
+                continue
+            self._buf.extend(chunk)
 
 
 def send_ndjson(sock: socket.socket, obj: dict[str, Any]) -> None:
@@ -700,10 +766,11 @@ def run_daemon(
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(5.0)
     s.connect(sock_path)
-    rfile = s.makefile("r", encoding="utf-8", buffering=1)
+    s.settimeout(None)
+    reader = _NdjsonLineReader(s)
 
     send_ndjson(s, {"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {"api_version": API_VERSION, "client": "jepad"}})
-    hello_raw = rfile.readline().strip()
+    hello_raw = reader.readline(5.0).strip()
     print("[jepad] hello ->", hello_raw, flush=True)
     with contextlib.suppress(ValueError):
         hello_obj = json.loads(hello_raw)
@@ -718,7 +785,7 @@ def run_daemon(
             )
 
     send_ndjson(s, {"jsonrpc": "2.0", "id": 2, "method": "robot.subscribe", "params": {"hz": 50}})
-    sub_line = rfile.readline().strip()
+    sub_line = reader.readline(5.0).strip()
     print("[jepad] subscribe ->", sub_line, flush=True)
     warned_stand_slot = False
     with contextlib.suppress(json.JSONDecodeError, TypeError):
@@ -730,9 +797,6 @@ def run_daemon(
     with contextlib.suppress(OSError):
         send_ndjson(s, {"jsonrpc": "2.0", "id": 3, "method": "robot.policies", "params": {}})
         send_ndjson(s, {"jsonrpc": "2.0", "id": 4, "method": "robot.health", "params": {}})
-
-    # Non-fatal 1.0 s poll so relaxed/idle bus NEVER crashes jepad!
-    s.settimeout(1.0)
 
     log_f = log_out.open("a", encoding="utf-8") if log_out else None
     pstate = ObsParserState(
@@ -755,9 +819,9 @@ def run_daemon(
     try:
         while not stop:
             try:
-                line = rfile.readline()
+                line = reader.readline(1.0)
             except TimeoutError:
-                # Idle/relaxed bus timeout: clear stale incremental ring & derivative state so resume is clean!
+                # Idle/relaxed bus timeout via select(): clear stale ring & derivative state so resume is clean!
                 engine.reset()
                 pstate.reset_derivatives()
                 non_walk_ticks = 0
@@ -767,7 +831,7 @@ def run_daemon(
                 prefall_stopped = False
                 prefall_calm_ticks = 0
                 continue
-            except (ConnectionResetError, BrokenPipeError):
+            except (ConnectionResetError, BrokenPipeError, OSError):
                 print("[jepad] robotd socket closed", flush=True)
                 break
             if not line:
@@ -803,8 +867,9 @@ def run_daemon(
             params = msg.get("params") or {}
             parsed = build_obs_61_from_robot_state(params, pstate, now_mono=now_m)
             is_walk = (parsed.policy == "walk") if parsed.policy else (parsed.cmd_mag > 0.04)
-            # Lifecycle hygiene: skip advancing v26_state during pickup (reset on enter/exit) and reset after
-            # >= 3 consecutive non-walk/non-held policy ticks (preserves 1-tick `"held"` bus-coast glitch immunity!).
+            # Lifecycle hygiene: skip advancing state during pickup (reset on enter/exit) and reset after
+            # >= 3 consecutive non-walk/non-held policy ticks (preserving 1-tick `"held"` glitch immunity,
+            # AND never counting a PRE_FALL-induced `stand` swap as a reset while brake is latched!).
             if parsed.picked_up:
                 if not was_picked_up:
                     engine.reset()
@@ -814,7 +879,7 @@ def run_daemon(
                 if was_picked_up:
                     engine.reset()
                     was_picked_up = False
-                if parsed.policy and parsed.policy not in ("walk", "held"):
+                if parsed.policy and parsed.policy not in ("walk", "held") and not prefall_stopped:
                     non_walk_ticks += 1
                     if non_walk_ticks == 3:
                         engine.reset()
@@ -826,8 +891,15 @@ def run_daemon(
             tick_i += 1
 
             # Safe velocity governor (NEVER calls `robot.pose {active: true}` while walking!)
-            # Gate actuation until walk_calibrated (or explicit --tau99) so initial floor vibration never deadlocks!
-            if mode == "reflex" and govern_move and engine.walk_calibrated and not parsed.picked_up and is_walk:
+            # Keep PRE_FALL latch intact across `stand` ticks triggered by our own zero-velocity brake!
+            govern_eligible = (
+                mode == "reflex"
+                and govern_move
+                and engine.walk_calibrated
+                and (not parsed.picked_up)
+                and (is_walk or prefall_stopped)
+            )
+            if govern_eligible:
                 ext_req = parsed.external_req
                 ext_mag = float(np.linalg.norm(ext_req))
 
@@ -836,8 +908,8 @@ def run_daemon(
                     warned_padd_race = True
                     print(
                         f"\n[jepad WARN] Active 50 Hz writer '{parsed.move_source}' detected during --govern-move! "
-                        "For zero-contention closed-loop adaptation, load `phoebe_3d_jepa_v2_6_robotd_walk.onnx` "
-                        "via `robotctl policy load walk` and run `jepad --mode shadow`.",
+                        "A 50 Hz joystick writer overwrites reflex commands within 1 tick; for gamepad driving, "
+                        "load a drop-in adaptive walk ONNX via `robotctl policy load walk` and run `jepad --mode shadow`.",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -853,8 +925,8 @@ def run_daemon(
                     prefall_ticks = (prefall_ticks + 1) if tk.tier == "PRE_FALL" else 0
                     prefall_calm_ticks = (prefall_calm_ticks + 1) if tk.surprise_ratio < 0.85 else 0
 
-                    # PRE_FALL emergency brake: send `robot.move {vx:0, vy:0, vyaw:0}` (NOT id-less `robot.stop`
-                    # which `robotd` silently drops!) and latch until stick release OR 10 consecutive calm ticks (<0.85x)!
+                    # PRE_FALL emergency brake: send `robot.move {vx:0, vy:0, vyaw:0}` and latch until
+                    # stick release, pickup, OR 10 consecutive calm ticks (< 0.85x), surviving stand swaps!
                     if prefall_ticks >= 3 or (prefall_stopped and prefall_calm_ticks < 10):
                         prefall_stopped = True
                         throttle_active = True
@@ -863,7 +935,10 @@ def run_daemon(
                         last_send_tick = tick_i
                     else:
                         prefall_stopped = False
-                        if tk.vel_scale < 0.99:
+                        if not is_walk:
+                            throttle_active = False
+                            last_scale = 1.0
+                        elif tk.vel_scale < 0.99:
                             last_scale = float(tk.vel_scale)
                             _send_move(s, ext_req * last_scale)
                             throttle_active = True
@@ -883,11 +958,16 @@ def run_daemon(
                 prefall_ticks = 0
                 prefall_stopped = False
                 prefall_calm_ticks = 0
+                throttle_active = False
+                last_scale = 1.0
 
             if log_f is not None:
+                is_warm = int(getattr(engine, "warmup_frames", 0)) >= int(getattr(engine, "hist_len", HIST_LEN))
                 log_f.write(json.dumps({
                     "t": round(tk.t_mono, 4),
                     "policy": parsed.policy,
+                    "picked_up": bool(parsed.picked_up),
+                    "warm": bool(is_warm),
                     "obs": [round(float(x), 4) for x in parsed.obs_61],
                     "z_c": [round(float(x), 3) for x in tk.z_c],
                     "s_raw": round(tk.surprise_raw, 5),
@@ -916,7 +996,7 @@ def run_daemon(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="jepad — 50 Hz Proprioceptive JEPA v2.6 Sidecar Daemon for Microduck / Phoebe.")
+    p = argparse.ArgumentParser(description="jepad — 50 Hz Proprioceptive JEPA Sidecar Daemon for Microduck-class robots.")
     p.add_argument("--onnx", type=Path, default=None, help="Path to exported JEPA ONNX model (auto-detects bundled model if omitted)")
     p.add_argument("--sock", default=DEFAULT_SOCK, help="Path to robotd Unix domain socket")
     p.add_argument("--mode", choices=["shadow", "reflex"], default="shadow", help="shadow = read-only monitor (recommended); reflex = bounded velocity governor")

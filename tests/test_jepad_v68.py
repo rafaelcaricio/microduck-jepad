@@ -278,6 +278,164 @@ def test_jepad_service_config_valid() -> None:
     assert "jepad_encoder_v2_6.onnx" in svc, "jepad.service must reference jepad_encoder_v2_6.onnx!"
     assert "/opt/jepad/.venv/bin/jepad" in svc
     assert "MemoryMax=256M" in svc
+    assert "Restart=always" in svc and "PartOf=robotd.service" in svc
+
+
+def test_idle_socket_timeout_survives_and_resets() -> None:
+    """Regression test for P0 #1: idle bus gap > 1.0 s must NOT raise CPython makefile timed-out OSError!"""
+    with tempfile.TemporaryDirectory() as td:
+        sock_path = os.path.join(td, "robotd.sock")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(1)
+
+        def server_fn() -> None:
+            conn, _ = srv.accept()
+            rf = conn.makefile("r", encoding="utf-8", buffering=1)
+            h_req = json.loads(rf.readline())
+            conn.sendall((json.dumps({"jsonrpc": "2.0", "id": h_req["id"], "result": {"api_version": 68}}) + "\n").encode())
+            s_req = json.loads(rf.readline())
+            conn.sendall((json.dumps({"jsonrpc": "2.0", "id": s_req["id"], "result": {"ok": True}}) + "\n").encode())
+            for i in range(4):
+                st = {
+                    "jsonrpc": "2.0", "method": "robot.state",
+                    "params": {
+                        "t": i * 0.02, "policy": "walk",
+                        "obs": [0.0] * 5 + [-1.0] + [0.0] * 42 + [0.22, 0.0, 0.0] + [0.0] * 10,
+                        "safety": {"picked_up": False},
+                        "move": {"requested": [0.22, 0.0, 0.0], "applied": [0.22, 0.0, 0.0], "source": "client"},
+                    },
+                }
+                conn.sendall((json.dumps(st) + "\n").encode())
+                time.sleep(0.01)
+            # Pause > 1.0 s to trigger select() timeout in _NdjsonLineReader!
+            time.sleep(1.15)
+            for i in range(4, 8):
+                st = {
+                    "jsonrpc": "2.0", "method": "robot.state",
+                    "params": {
+                        "t": 1.2 + i * 0.02, "policy": "walk",
+                        "obs": [0.0] * 5 + [-1.0] + [0.0] * 42 + [0.22, 0.0, 0.0] + [0.0] * 10,
+                        "safety": {"picked_up": False},
+                        "move": {"requested": [0.22, 0.0, 0.0], "applied": [0.22, 0.0, 0.0], "source": "client"},
+                    },
+                }
+                conn.sendall((json.dumps(st) + "\n").encode())
+                time.sleep(0.01)
+            time.sleep(0.03)
+            conn.close()
+            srv.close()
+
+        th = threading.Thread(target=server_fn, daemon=True)
+        th.start()
+        eng = _FakeEngine([0.3] * 20)
+        jepad.run_daemon(eng, sock_path, mode="shadow", govern_move=False, action_scale=1.0, log_out=None, quiet=True)
+        th.join(timeout=5.0)
+
+    assert eng.step_count == 8, f"Expected all 8 ticks processed across 1.15s idle gap, got {eng.step_count}"
+    assert eng.reset_count >= 1, f"Expected clean engine.reset() on idle timeout, got {eng.reset_count}"
+
+
+def test_prefall_latch_survives_stand_slot_swap() -> None:
+    """Regression test for P0 #2: PRE_FALL zero-velocity brake must stay latched across `stand` ticks!"""
+    # 0..2: PRE_FALL (3.0) -> latches 0.0
+    # 3..5: robotd swaps into policy='stand' while surprise stays elevated (1.5) -> MUST keep vx=0 & NOT reset!
+    # 6..7: resumes policy='walk' with ratio=1.5 -> MUST stay latched at vx=0.0!
+    # 8..17: 10 calm ticks (<0.85) -> releases cleanly at tick 17!
+    timeline = [
+        ("walk", 3.0), ("walk", 3.0), ("walk", 3.0),
+        ("stand", 1.5), ("stand", 1.5), ("stand", 1.5),
+        ("walk", 1.5), ("walk", 1.5),
+    ] + [("walk", 0.50)] * 10
+    received: list[dict] = []
+
+    with tempfile.TemporaryDirectory() as td:
+        sock_path = os.path.join(td, "robotd.sock")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(1)
+
+        def server_fn() -> None:
+            conn, _ = srv.accept()
+            rf = conn.makefile("r", encoding="utf-8", buffering=1)
+            h_req = json.loads(rf.readline())
+            conn.sendall((json.dumps({"jsonrpc": "2.0", "id": h_req["id"], "result": {"api_version": 68}}) + "\n").encode())
+            s_req = json.loads(rf.readline())
+            conn.sendall((json.dumps({"jsonrpc": "2.0", "id": s_req["id"], "result": {"ok": True}}) + "\n").encode())
+            conn.setblocking(False)
+            buf = b""
+            for i, (pol, _r) in enumerate(timeline):
+                st = {
+                    "jsonrpc": "2.0", "method": "robot.state",
+                    "params": {
+                        "t": i * 0.02, "policy": pol,
+                        "obs": [0.0] * 5 + [-1.0] + [0.0] * 42 + [0.22, 0.0, 0.0] + [0.0] * 10,
+                        "safety": {"picked_up": False},
+                        "move": {"requested": [0.22, 0.0, 0.0], "applied": [0.0 if pol == "stand" else 0.22, 0.0, 0.0], "source": "client"},
+                    },
+                }
+                conn.sendall((json.dumps(st) + "\n").encode())
+                time.sleep(0.008)
+                try:
+                    chunk = conn.recv(65536)
+                    if chunk:
+                        buf += chunk
+                        while b"\n" in buf:
+                            line, buf = buf.split(b"\n", 1)
+                            if line:
+                                obj = json.loads(line.decode())
+                                obj["_tick"] = i
+                                received.append(obj)
+                except BlockingIOError:
+                    pass
+            conn.close()
+            srv.close()
+
+        th = threading.Thread(target=server_fn, daemon=True)
+        th.start()
+        eng = _FakeEngine([r for _, r in timeline])
+        jepad.run_daemon(eng, sock_path, mode="reflex", govern_move=True, action_scale=1.0, log_out=None, quiet=True)
+        th.join(timeout=3.0)
+
+    move_cmds = [m for m in received if m.get("method") == "robot.move"]
+    latched = [m for m in move_cmds if 2 <= m["_tick"] <= 16]
+    assert latched and all(m["params"]["vx"] == 0.0 for m in latched), f"PRE_FALL latch leaked across stand swap: {latched}"
+    assert eng.reset_count == 0, f"PRE_FALL-induced stand ticks must not reset engine! got reset_count={eng.reset_count}"
+
+
+def test_unreadable_override_toml_and_warm_mask() -> None:
+    """Regression tests for P1 #4 (unreadable override layer) and P2 (calibrate warm/picked_up mask)."""
+    with tempfile.TemporaryDirectory() as td:
+        base_p = Path(td) / "base.toml"
+        over_p = Path(td) / "override.toml"
+        base_p.write_text("[policy]\naction_scale = 0.9\nvoltage_adapt = true\n", encoding="utf-8")
+        over_p.write_text("[policy]\naction_scale = 1.0\nvoltage_adapt = false\n", encoding="utf-8")
+        os.chmod(over_p, 0o000)
+        try:
+            if os.geteuid() != 0:
+                warns, v_ok = jepad.check_robotd_config(expected_action_scale=1.0, toml_paths=(base_p, over_p))
+                assert not warns and not v_ok, f"Unreadable override must return unverified ([], False), got {(warns, v_ok)}"
+        finally:
+            os.chmod(over_p, 0o600)
+
+        # Warmup & picked_up spikes must be masked out by calibrate.compute_calibration()!
+        log_p = Path(td) / "warm_mask.jsonl"
+        with log_p.open("w", encoding="utf-8") as f:
+            for t in range(120):
+                warm = t >= 40
+                picked = 60 <= t < 70
+                s_val = 0.50 if (not warm or picked) else 0.05
+                obs = np.zeros(61, dtype=np.float32)
+                obs[5] = -1.0
+                obs[48] = 0.22
+                f.write(json.dumps({
+                    "t": t * 0.02, "policy": "walk", "warm": warm, "picked_up": picked,
+                    "obs": obs.tolist(), "z_c": [0.0] * 34, "s_raw": s_val, "s_ratio": 0.5, "tau_99": 0.07,
+                }) + "\n")
+        lg = calibrate.load_log(log_p)
+        cal = calibrate.compute_calibration(lg)
+        assert int(cal["n_walk_ticks"]) == 70, f"Expected 70 steady warm unpicked ticks, got {cal['n_walk_ticks']}"
+        assert abs(float(cal["q98"]) - 0.05) < 1e-5, f"Warmup/picked_up spikes leaked into q98: {cal}"
 
 
 def test_v26_stateful_engine_reset_idempotence() -> None:
@@ -557,6 +715,15 @@ class TestJepadV68(unittest.TestCase):
 
     def test_robotd_config_lr_sym_and_scale(self) -> None:
         test_robotd_config_audit_and_lr_symmetry()
+
+    def test_idle_socket_timeout_recovery(self) -> None:
+        test_idle_socket_timeout_survives_and_resets()
+
+    def test_prefall_stand_swap_latch(self) -> None:
+        test_prefall_latch_survives_stand_slot_swap()
+
+    def test_unreadable_toml_and_warm_mask(self) -> None:
+        test_unreadable_override_toml_and_warm_mask()
 
 
 if __name__ == "__main__":

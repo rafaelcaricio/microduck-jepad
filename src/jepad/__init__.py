@@ -1,4 +1,4 @@
-"""jepad — Proprioceptive JEPA Sidecar Daemon & Hardware Bring-Up Tools for Microduck / Phoebe."""
+"""jepad — Proprioceptive JEPA Sidecar Daemon & Hardware Bring-Up Tools for Microduck-Class Robots."""
 from __future__ import annotations
 
 __version__ = "0.2.6"

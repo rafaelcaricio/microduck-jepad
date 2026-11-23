@@ -1,6 +1,6 @@
 # Hardware Bring-Up Guide (Microduck & Custom Bipeds)
 
-This guide takes you from zero to running `jepad` on a real Microduck-class robot (stock Open Duck Mini / Microduck or custom servo builds) running upstream `robotd` (API v68) in **~10 minutes** — **with zero Rust or firmware edits**.
+This guide takes you from zero to running `jepad` on a real Microduck-class robot (stock Microduck with Dynamixel XL330 servos, or custom `robotd`-based servo builds) running upstream `robotd` (API v68) in **~10 minutes** — **with zero Rust or firmware edits**.
 
 > **Example build note:** The commands below reference the bundled **Phoebe** example models (`models/jepad_encoder_v2_6.onnx` and `models/phoebe_3d_jepa_v2_6_robotd_walk.onnx`, trained for a custom 3S HL-2915 Microduck). If you are deploying on a stock Dynamixel XL330 Microduck or an STS3215 build, swap in the ONNX files trained for your own robot's MuJoCo model and base walk policy.
 
@@ -30,7 +30,7 @@ python3 -m unittest discover -s tests -v
 jepad --onnx models/jepad_encoder_v2_6.onnx --self-test
 ```
 
-Expect **< 1.2 ms** per tick on a Raspberry Pi 5 / Cortex-A76 (< 6% of the 20 ms 50 Hz control loop budget).
+Estimated **< 1.2 ms** per tick on a Raspberry Pi 5 / Cortex-A76 (< 6% of the 20 ms 50 Hz loop budget; measured `0.43 ms` on 1-thread x86 CPU).
 
 ---
 
@@ -109,7 +109,8 @@ jepad \
   --tau99 <your_calibrated_tau99>
 ```
 
-> **Gamepad note:** If a 50 Hz joystick daemon (`padd` or `autod`) is simultaneously sending commands while `--govern-move` is active, `jepad` logs a one-time contention warning. For smooth manual driving on rough or slippery terrain, prefer **Step 4** (drop-in adaptive policy + `--mode shadow`).
+> **Important limitation with gamepad daemons (`padd` / `autod`):** Active `--govern-move` velocity braking only works when **no other 50 Hz writer** is continuously streaming `robot.move` commands. If `padd` or `autod` is actively writing at 50 Hz, any reflex throttle or brake command from `jepad` is overwritten within one tick (20 ms), and `jepad` emits a warning. For live manual gamepad driving on rough or slippery terrain, use **Step 4** (drop-in adaptive walk ONNX + `jepad --mode shadow`).
+> Also note: if your `robotd` has a separate `stand` policy loaded, `jepad` keeps the `PRE_FALL` latch active across `stand` swaps until stick release, pickup, or 10 consecutive calm ticks.
 
 ### Built-In Safety Interlocks
 

@@ -12,9 +12,9 @@ Most walking policies for small bipeds work great on clean, flat floors — unti
 
 - **No extra sensors:** Uses only the IMU and joint positions/velocities your robot already streams.
 - **Drop-in for stock `robotd`:** Talks to stock upstream `robotd` over its normal Unix socket (API v68), or loads directly as a stateful ONNX walking policy — zero Rust edits or firmware reflashing required.
-- **Built for the whole Microduck ecosystem:** Designed for the stock Open Duck Mini / Microduck (`Dynamixel XL330`) as well as custom community builds using different servos (`STS3215`, `HL-2915`, etc.), batteries, and 3D-printed bodies.
-- **Raspberry Pi friendly:** Pure Python with only `numpy` and `onnxruntime` (no PyTorch on the robot), taking **under 1 millisecond per control tick** on a single CPU core.
-- **Zero-harm by design:** Calm standing, head/neck control, and fallen get-up reflexes stay completely untouched.
+- **Built for any Microduck-class `robotd` build:** Works for stock Microduck (`Dynamixel XL330-M288-T`) as well as custom `robotd`-based community builds using different servos (`STS3215`, `HL-2915`, etc.), batteries, and 3D-printed bodies *(other biped stacks such as Open Duck Mini v2 use their own runtime rather than `robotd`, though the same world-model method applies when trained for their kinematics and actuators)*.
+- **Raspberry Pi friendly:** Pure Python with only `numpy` and `onnxruntime` (no PyTorch on the robot), taking **under 1 millisecond per control tick** on a single x86 CPU core (estimated `< 1.2 ms` on Raspberry Pi 5).
+- **Zero-harm by design:** Calm standing, head/neck control, and fallen get-up reflexes stay completely untouched relative to the base walking policy.
 
 ---
 
@@ -46,8 +46,8 @@ Think about how you walk across a dark room: even without seeing the floor, your
 | Mode | What it does | Touches motors? | Best for |
 |---|---|---|---|
 | **Shadow (`--mode shadow`)** | Watches telemetry, logs what the world model feels, and auto-calibrates to your floor | **No** (100% read-only) | First bring-up, debugging, surface calibration |
-| **Reflex (`--mode reflex --govern-move`)** | Keeps your existing walking policy untouched and throttles/pauses speed commands when a slip or impending fall is detected | Velocity commands only | Adding a safety net to any existing walk policy |
-| **Full Adaptive Policy (ONNX drop-in)** | Loads directly into `robotd`'s walking slot so the robot actively adjusts its leg gait on ice, slopes, pebbles, or payload changes | Full closed-loop legs (head & stand untouched) | Best stability on rough or slippery terrain |
+| **Reflex (`--mode reflex --govern-move`)** | Keeps your existing walking policy untouched and throttles/pauses speed commands when a slip or impending fall is detected | Velocity commands only | Adding a safety net to any walk policy (when no 50 Hz joystick writer is active) |
+| **Full Adaptive Policy (ONNX drop-in)** | Loads directly into `robotd`'s walking slot so the robot actively adjusts its leg gait on ice, slopes, pebbles, or payload changes | Full closed-loop legs (head & stand untouched) | Best stability on rough or slippery terrain, including live gamepad driving |
 
 ---
 
@@ -59,8 +59,11 @@ Because motor torque, gear backlash, and weight distribution vary from robot to 
 
 To make it easy to test the software end-to-end right out of the box, this repository bundles a **reference example** trained for **Phoebe** — a custom 14-DOF Microduck build powered by HL-2915 servos on a 3S battery:
 
-- **On normal flat ground:** Matches the base policy identically when standing still (`0.0` difference) and preserves fast forward, reverse, turning, and self-righting get-up behavior.
-- **On hard & unseen terrain (independent CPU MuJoCo physics with `robotd` motor smoothing):** Improves survival across ice, side-slopes, 3D cobblestones, an unseen slippery left foot, and a wet rocking deck from **54%** (base robust policy) to **92%**, at **~0.6 ms/tick** on a single CPU thread.
+- **On normal flat ground:** Matches the base policy bit-for-bit when standing still (`0.0` difference), keeps fast forward walking (`0.36 m/s`), turning, and fallen self-righting (`4/4` poses) intact, and maintains stable reverse walking (slightly more conservative in reverse speed than the base policy).
+- **On hard & unseen terrain (independent CPU MuJoCo physics across ice, side-slopes, 3D cobblestones, an unseen slippery left foot, and a wet rocking deck):**
+  - With `robotd`'s hardware motor smoothing filter active: **92%** survival vs **54%** (base robust policy) and **68%** (matched-capacity raw-history RL baseline).
+  - Without motor smoothing: **88%** survival vs **66%** (base robust) and **84%** (raw-history baseline).
+  - Single-thread x86 CPU runtime: **~0.62 ms/tick** for the full adaptive policy (**~0.43 ms/tick** for the read-only encoder).
 
 Full simulation tables and controlled ablations for the Phoebe example build are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
@@ -99,7 +102,7 @@ jepad-calibrate --flat /tmp/flat_floor.jsonl
 
 ### 3. Activate Protection on the Robot
 
-**Option A — Reflex Safety Brake (keeps your current walk policy):**
+**Option A — Reflex Safety Brake (keeps your current walk policy; for autonomous / non-50 Hz writers):**
 ```bash
 jepad \
   --onnx models/jepad_encoder_v2_6.onnx \
@@ -109,7 +112,7 @@ jepad \
   --tau99 <your_calibrated_tau99>
 ```
 
-**Option B — Full Adaptive Walk Policy (drop-in ONNX for `robotd`):**
+**Option B — Full Adaptive Walk Policy (drop-in ONNX for `robotd`, works seamlessly with gamepad driving):**
 ```bash
 # Using a policy trained for your robot (shown below with the Phoebe example bundle)
 robotctl policy load stand none
@@ -122,50 +125,49 @@ robotctl policy load walk models/phoebe_3d_jepa_v2_6_robotd_walk.onnx
 
 ## Training for Your Own Robot
 
-Want to build a `jepad` world model for a stock XL330 Microduck, an STS3215 build, or another small biped?
+This repository (`jepad`) ships the lightweight zero-PyTorch runtime daemon, calibrator, tests, and example ONNX files. The companion GPU training scripts live in the parent `jepa-studies` research repository (`phoebe_adapt/mujoco3d/`):
 
-1. Start with your robot's MuJoCo model and working `velstand` base walking policy.
-2. Train the proprioceptive world model on simulated stress conditions (low friction, slopes, uneven bumps, moving floor, payload/voltage sag) — takes ~5 minutes on a single consumer GPU.
-3. Train the lightweight residual adapter on top of your frozen walking trunk (~15 minutes) and export the standalone CPU ONNX files for `robotd` and `jepad`.
+1. Start with your robot's MuJoCo model and a working base walking policy.
+2. Train the proprioceptive world model on simulated stress conditions (low friction, slopes, uneven bumps, moving floor, payload/voltage sag) on a consumer GPU (typically a few minutes on an RTX-class GPU).
+3. Train the lightweight residual adapter on top of your frozen walking trunk and export the standalone CPU ONNX files for `robotd` and `jepad`.
 4. Calibrate in `--mode shadow` on your real floor with `jepad-calibrate`.
 
 ---
 
 ## Under the Hood: Technical Deep Dive
 
-*Everything above is enough to install and use `jepad`. This section is for robotics engineers and ML practitioners who want to know how the world model, control architecture, and `robotd` integration work internally.*
+*Everything above is enough to install and use `jepad`. This section is for robotics engineers and ML practitioners who want exact details on the world model, control architecture, and `robotd` integration.*
 
 ### 1. Proprioceptive Input & Kinematic Enrichment (Zero Command Leakage)
 
-Every 50 Hz tick (`dt = 20 ms`), the robot provides a standard 61-D observation vector (body angular velocity, projected gravity, 14 relative joint positions, 14 joint velocities, 14 previous actions, and 13 user commands).
+Every 50 Hz tick (`dt = 20 ms`), the robot provides a 61-D observation vector (body angular velocity, projected gravity, 14 relative joint positions, 14 joint velocities, 14 previous actions, and 13 user commands).
 
 Before feeding the rolling 40-frame (`0.80 s`) window into the encoder:
-- **Strictly command-blind encoder:** User velocity/pose commands (`obs[48:61]`) are excluded from the encoder input (`∂Z/∂cmd == 0`), so the world representation cannot cheat by memorizing joystick inputs — it must infer physics purely from body motion and motor response.
-- **Physics enrichment per frame:** Each new tick is enriched analytically with forward-kinematics foot height/attitude, stance-phase probability weights, finite-difference joint/IMU accelerations, and Screw-Jacobian stance velocity & wrench proxies (catching subtle foot slip, per-leg friction asymmetry, and contact non-planarity).
-- **Incremental ring state:** In deployment ONNX, kinematic enrichment runs **only on the 1 newest frame per tick** and shifts a cached ring buffer — cutting CPU work dramatically compared to re-computing kinematics over 40 frames every step.
+- **Strictly command-blind encoder:** User velocity/pose commands (`obs[48:61]`) are excluded from the encoder input (`∂Z/∂cmd == 0`), so the representation cannot memorize joystick inputs — it must infer physics from body motion and motor response.
+- **Physics enrichment:** Each tick computes analytical forward-kinematics foot height/attitude, soft stance-phase weights, finite-difference joint/IMU accelerations, Screw-Jacobian stance velocity (`-(J dq + ω × p)`), and a **linearized Cartesian foot deflection proxy** (`-J(a - q)`, proportional to `J J^T f / Kp` without inverting near knee singularities).
+- **Incremental ring state:** In deployment ONNX, kinematic enrichment runs only on the **2-frame pair** `[obs_prev, obs_cur]` (20× less work than re-computing all 40 frames) and shifts an internal ring buffer.
 
 ### 2. Dual-Timescale JEPA World Model (`Z_persist` + `Z_dyn`)
 
-Instead of reconstructing raw noisy sensor streams (like an autoencoder), `jepad` trains a **Joint-Embedding Predictive Architecture (JEPA)** in latent space using an EMA target encoder and isotropic Gaussian anti-collapse regularization (SIGReg + SADL):
+Instead of reconstructing raw noisy sensors, the world model trains a **Joint-Embedding Predictive Architecture (JEPA)** in latent space using an EMA target encoder (`τ: 0.992 → 0.998`) and isotropic Gaussian anti-collapse regularization (`SIGReg` + `SADL`):
 
-- **Slow persistent context (`Z_persist`, 18-D, low-pass filtered):**
-  - Captures physical properties that persist across multiple strides: per-foot ground friction (`mu_L`, `mu_R` separately, via weight-shared left/right leg encoders), 3D slope angle/direction, surface roughness/pebbles, added trunk payload, and servo stiffness/voltage sag.
-  - Centering against a learned command-conditioned flat-ground baseline removes normal walking-speed drift, so `Z_persist ≈ 0` on dry flat ground across speeds.
+- **Slow persistent context (`Z_persist`, 18-D, low-pass filtered at `α = 0.14`):**
+  - Encodes persistent terrain & body properties: per-foot friction (`mu_L`, `mu_R` via weight-shared left/right leg encoders), 3D slope gradient, surface roughness, added payload, and servo stiffness/voltage sag.
+  - Inside the drop-in walk ONNX, subtracting a fitted command-conditioned flat-ground baseline reduces speed-induced drift across `0.22 → 0.36 m/s` by **57.8%** (while the standalone `jepad` encoder subtracts a calibrated static flat-walk reference vector `z_flat_ref`).
 - **Fast dynamic state (`Z_dyn`, 16-D, 50 Hz):**
-  - Captures rapid 320 ms motion dynamics: foot contact timing, swing clearance, ground impact forces, slip onset, and swaying-deck accelerations.
-  - Trained with both 1-step (`20 ms`) deterministic latent prediction and multi-modal (`K = 4` softmin) `80 ms` latent prediction conditioned on the actions sent, plus training-only physical grounding and capture-point instability heads (discarded at export = `0` runtime FLOPs).
+  - Captures rapid 320 ms dynamics: foot contact timing, swing clearance, vertical load, slip onset, and swaying-deck motion.
+  - Trained with 1-step (`20 ms`) deterministic prediction, one-shot multi-modal (`K = 4` softmin) `80 ms` prediction, plus training-only signed physical grounding and discounted tilt/gyro/slip/fall instability energy heads (all discarded at export = `0` runtime FLOPs).
 
 ### 3. Strictly Causal Prediction Error ("Surprise")
 
-At runtime, the model stores a tiny 4-tick FIFO cache of its own past latent states and actions. On tick `t`, it compares the newly encoded `Z_dyn(t)` against what the predictor forecast from `t - 1` (`20 ms`) and `t - 4` (`80 ms`):
+At runtime, a 4-tick FIFO cache stores past latent states and actions. On tick `t`, `Z_dyn(t)` is compared against predictions made from `t - 1` (`20 ms`) and `t - 4` (`80 ms`):
 
-- **Self-motion cancellation:** Predictable flat-ground steps cancel out (`innovation ≈ 0`).
-- **Immediate anomaly signal:** Stepping onto ice, hitting a loose stone, or suffering a sudden servo brownout produces a sharp causal spike within `20–80 ms` — **with zero future leakage**.
-- In **`jepad --mode reflex`**, this scalar `80 ms` surprise drives a speed-aware threshold with hysteresis (`PRE_FALL` latch, picked-up suspension, and deadman-safe zero-velocity keepalive).
+- **Anomaly detection (`jepad --mode reflex`):** Exported scalar `surprise` is the hard `min_k` `80 ms` prediction MSE across the `K = 4` routes, achieving `~4.4×` separation between nominal flat walking and unseen OOD disturbances with zero future leakage.
+- **Closed-loop role:** Controlled ablations (see [docs/BENCHMARKS.md](docs/BENCHMARKS.md)) show that in steady-state GPU MuJoCo benchmarks, most closed-loop survival gain is already carried by `(Z_persist, Z_dyn, gait-phase fast_head)`, while the causal innovation features (`e_1`, softmin `e_4`, scalar `s_1 / s_4`) serve primarily as the low-latency anomaly detector in `jepad` and improve hardware-IIR robustness on unseen CPU simulator disturbances.
 
 ### 4. Zero-Harm Dual-Rate Adaptive Controller
 
-Rather than replacing your carefully tuned walking policy from scratch, the closed-loop adapter wraps your **100% frozen base walking trunk** (`fc0..fc3`, zero trunk weight updates):
+Rather than replacing your base walking policy from scratch, the closed-loop adapter wraps the **100% frozen symmetric base walking trunk** (`fc0..fc3`, zero trunk weight updates):
 
 ```text
                    ┌─────────────────────────────┐
@@ -179,19 +181,19 @@ Rather than replacing your carefully tuned walking policy from scratch, the clos
     e_1, e_4, surprise] ──────┴──► Gait-Phase Fast Reflex ─────┘
 ```
 
-- **Frequency separation:** Slow terrain/body adaptation acts smoothly via origin-zeroed FiLM modulation (`film(z) - film(0)`) on low-pass `Z_persist`, while sudden slips/bumps trigger a bounded gait-phase-conditioned fast leg reflex trained with a Sobolev action-slew penalty for phase margin under `robotd`'s hardware action IIR filter (`legs = 0.7`, `head = 0.5`).
-- **Hard algebraic guarantees (verified directly in ONNX Runtime):**
-  - **Calm stand:** Activity gate is identically `0.0` at stand -> bit-exact match to the base policy (`0.0` diff).
-  - **Prone self-righting:** Activity gate smoothly turns off when tilted past `62°` -> stock get-up reflexes are untouched (`0.0` diff).
-  - **Head isolation:** Residual mask zeroes head/neck joints `[5:9]` -> camera/head tracking is untouched (`0.0` diff).
-  - **Exact left/right equivariance:** Batched `B = 2` sagittal mirror averaging (`orig` + `mirror`) eliminates lateral yaw bias (`< 1e-5` error).
-  - **Bounded authority:** Per-joint leg corrections are strictly capped at `±0.35 rad` (`±20.1°`).
+- **Frequency separation:** Slow terrain/body adaptation uses origin-zeroed FiLM modulation (`film(z) - film(0)`) driven by low-pass `Z_persist`, while rapid leg corrections use a gait-phase-conditioned fast residual trained with a Sobolev action-slew penalty for stability under `robotd`'s hardware action IIR filter (`legs = 0.7`, `head = 0.5`).
+- **Hard algebraic guarantees (verified in ONNX Runtime):**
+  - **Calm stand:** Activity gate is identically `0.0` at stand -> bit-exact match (`0.0` diff) to the frozen base policy.
+  - **Prone self-righting:** Activity gate turns off cleanly past `62°` tilt -> bit-exact match (`0.0` diff) to the frozen Stage-1 base policy (`4/4` recovery poses).
+  - **Head isolation:** Leg mask zeroes head/neck joints `[5:9]` -> bit-exact match (`0.0` diff) to the base policy.
+  - **Exact left/right equivariance:** For upright locomotion (`tilt <= 48°`, smoothly releasing by `62°` for prone kip-up), 2-batch Reynolds mirror averaging (`0.5 * (π(o) + M_a π(M_o o))`) eliminates lateral yaw bias (`< 1e-5` error; standalone `jepad` encoder runs `B = 1`).
+  - **Bounded authority:** Deployed ONNX applies a hard per-joint leg residual cap of `±0.35 rad` (`±20.1°`).
 
 ### 5. Zero-Edit `robotd` Stateful ONNX Integration
 
 Upstream `robotd` (`duck-control/src/policy.rs`) natively supports stateful recurrent ONNX policies with signature `(obs[1, 61], h_in[1, 1, D], c_in[1, 1, D]) -> (actions[1, 14], h_out[1, 1, D], c_out[1, 1, D])`.
 
-The exporter packs the entire incremental 40-frame enriched ring buffer, low-pass `Z_persist` state, and 4-tick causal predictor cache into `h_in / h_out`. From `robotd`'s point of view it is just another standard ONNX walking policy — executing the entire world model + dual-rate controller in **~0.6 ms/tick** on a single CPU thread with zero changes to `robotd`.
+The exporter packs the incremental 40-frame enriched ring buffer, low-pass `Z_persist` state, and 4-tick causal predictor cache into `h_in / h_out`. From `robotd`'s point of view it is a standard ONNX walking policy — executing the entire world model and dual-rate controller in **~0.62 ms/tick** on a single x86 CPU thread with zero changes to `robotd`.
 
 ---
 

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""jepad-calibrate — Real-to-Sim Shadow Telemetry Analyzer, L/R Symmetry Auditor & Threshold Calibrator.
+"""jepad-calibrate — Shadow Telemetry Analyzer, L/R Symmetry Auditor & Floor Threshold Calibrator.
 
 Inspects unlabeled `.jsonl` sessions recorded by `jepad --mode shadow --log-out` on real
-Microduck / Phoebe hardware, verifies all 61 observation channels against healthy physical bounds,
-audits L/R servo-encoder & bilateral `Z_persist` symmetry (catches asymmetric zero-offset before
-it looks like `unseen_sock`!), optionally verifies empirical effective `robotd` action scale against
-the loaded walk ONNX, computes exact hardware-calibrated `tau_99` & `z_flat_ref` directly from
-logged `s_raw`, and measures unsupervised floor-cluster separability across multiple sessions.
+Microduck-class hardware, verifies all 61 observation channels against healthy physical bounds,
+audits L/R servo-encoder & bilateral `Z_persist` symmetry, optionally verifies empirical effective
+`robotd` action scale against the loaded walk ONNX, computes hardware-calibrated `tau_99` &
+`z_flat_ref` directly from logged `s_raw` (excluding warmup & picked-up ticks), and measures
+unsupervised floor-cluster separability across multiple sessions.
 """
 from __future__ import annotations
 
@@ -31,13 +31,17 @@ class LoadedLog:
     s_raw: np.ndarray | None
     tau_99: np.ndarray | None
     policy: list[str]
+    warm: np.ndarray | None = None
+    picked_up: np.ndarray | None = None
 
 
 def load_log(path: Path) -> LoadedLog:
     obs_l, zc_l, sr_l, pol_l = [], [], [], []
-    sraw_l, tau_l = [], []
+    sraw_l, tau_l, warm_l, pick_l = [], [], [], []
     has_sraw = True
     has_tau = True
+    has_warm = True
+    has_pick = True
     with path.open("r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -61,6 +65,14 @@ def load_log(path: Path) -> LoadedLog:
                 tau_l.append(float(d["tau_99"]))
             else:
                 has_tau = False
+            if "warm" in d:
+                warm_l.append(bool(d["warm"]))
+            else:
+                has_warm = False
+            if "picked_up" in d:
+                pick_l.append(bool(d["picked_up"]))
+            else:
+                has_pick = False
     if not obs_l:
         raise ValueError(f"No valid telemetry records found in {path}")
     return LoadedLog(
@@ -70,6 +82,8 @@ def load_log(path: Path) -> LoadedLog:
         s_raw=np.asarray(sraw_l, dtype=np.float32) if has_sraw and len(sraw_l) == len(obs_l) else None,
         tau_99=np.asarray(tau_l, dtype=np.float32) if has_tau and len(tau_l) == len(obs_l) else None,
         policy=pol_l,
+        warm=np.asarray(warm_l, dtype=bool) if has_warm and len(warm_l) == len(obs_l) else None,
+        picked_up=np.asarray(pick_l, dtype=bool) if has_pick and len(pick_l) == len(obs_l) else None,
     )
 
 
@@ -79,11 +93,19 @@ def _walk_mask(log: LoadedLog, min_ticks: int = 25) -> np.ndarray:
         [(p == "walk") or (np.linalg.norm(obs_f[i, 48:51]) > 0.04) for i, p in enumerate(log.policy)],
         dtype=bool,
     )
-    if len(mask) > 40:
+    if log.picked_up is not None:
+        mask &= ~log.picked_up
+    if log.warm is not None:
+        mask &= log.warm
+    elif len(mask) > 40:
         mask[:40] = False
     if int(mask.sum()) < min_ticks:
         mask = np.ones(len(obs_f), dtype=bool)
-        if len(mask) > 40:
+        if log.picked_up is not None:
+            mask &= ~log.picked_up
+        if log.warm is not None:
+            mask &= log.warm
+        elif len(mask) > 40:
             mask[:40] = False
     return mask
 
@@ -282,7 +304,7 @@ def audit_effective_action_scale(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Audit real-Phoebe shadow logs and calibrate hardware tau_99.")
+    p = argparse.ArgumentParser(description="Audit shadow telemetry logs and calibrate hardware floor threshold (--tau99).")
     p.add_argument("--flat", type=Path, required=True, help="Nominal flat-floor walking .jsonl log")
     p.add_argument("--compare", type=Path, nargs="*", default=[], help="Optional extra floor logs (rug, ramp, slippery, etc.)")
     p.add_argument("--walk-onnx", type=Path, default=None, help="Optional walk ONNX to empirically verify robotd action_scale")
